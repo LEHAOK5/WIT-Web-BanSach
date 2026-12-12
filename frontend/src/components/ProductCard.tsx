@@ -15,17 +15,18 @@ export default function ProductCard({ product, onOpenDetail }: ProductCardProps)
 
   const handleQuickAdd = (e: React.MouseEvent) => {
     e.stopPropagation();
+    const firstVariant = product.variants?.[0];
     addItem({
       productId: product.id,
       name: product.name,
       slug: product.slug,
-      image: product.image,
-      color: product.availableColors[0]?.name || 'Tiêu chuẩn',
-      size: product.availableSizes[0] || 'L',
+      image: firstVariant?.image || product.image,
+      color: product.availableColors[0]?.name || firstVariant?.color || 'Tiêu chuẩn',
+      size: product.availableSizes[0] || firstVariant?.size || 'L',
       price: product.basePrice,
       originalPrice: product.originalPrice,
       quantity: 1,
-      stock: 50,
+      stock: firstVariant?.stock ?? 50,
     });
   };
 
@@ -38,7 +39,6 @@ export default function ProductCard({ product, onOpenDetail }: ProductCardProps)
       onClick={() => onOpenDetail(product)}
       className="group relative bg-white rounded-2xl border border-stone-200/80 overflow-hidden hover:shadow-xl transition-all duration-300 flex flex-col cursor-pointer"
     >
-      {/* Product Image & Badges */}
       <div className="relative aspect-[3/4] w-full overflow-hidden bg-stone-100">
         <img
           src={product.image}
@@ -46,15 +46,14 @@ export default function ProductCard({ product, onOpenDetail }: ProductCardProps)
           className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500"
         />
 
-        {/* Discount / Status Badge */}
         {product.discountBadge && (
           <span className="absolute top-3 left-3 bg-[#E28A55] text-white text-[11px] font-bold px-2.5 py-1 rounded-md shadow-sm">
             {product.discountBadge}
           </span>
         )}
 
-        {/* Quick View Floating Button */}
         <button
+          type="button"
           onClick={(e) => {
             e.stopPropagation();
             onOpenDetail(product);
@@ -66,8 +65,8 @@ export default function ProductCard({ product, onOpenDetail }: ProductCardProps)
           <Eye className="w-4 h-4" />
         </button>
 
-        {/* Round Quick Add Button (Bottom Right of Image, exactly like Mockup) */}
         <button
+          type="button"
           onClick={handleQuickAdd}
           className="absolute bottom-3 right-3 bg-stone-900 text-white p-2.5 rounded-full hover:bg-stone-800 shadow-md transition transform active:scale-90"
           title="Thêm nhanh vào giỏ"
@@ -77,14 +76,12 @@ export default function ProductCard({ product, onOpenDetail }: ProductCardProps)
         </button>
       </div>
 
-      {/* Product Info */}
       <div className="p-4 flex flex-col flex-1 justify-between space-y-3">
         <div className="space-y-1.5">
           <h3 className="font-semibold text-stone-900 text-sm sm:text-base line-clamp-1 group-hover:text-amber-800 transition">
             {product.name}
           </h3>
 
-          {/* Pricing */}
           <div className="flex items-baseline gap-2">
             <span className="text-stone-950 font-bold text-sm sm:text-base">
               {formatPrice(product.basePrice)}
@@ -96,26 +93,23 @@ export default function ProductCard({ product, onOpenDetail }: ProductCardProps)
             )}
           </div>
 
-          {/* Rating Stars */}
           <div className="flex items-center gap-1 pt-0.5">
             {[...Array(5)].map((_, i) => (
               <Star
                 key={i}
                 className={`w-3.5 h-3.5 ${
-                  i < product.rating
+                  i < Math.round(product.rating)
                     ? 'text-amber-400 fill-amber-400'
                     : 'text-stone-300'
                 }`}
               />
             ))}
-            <span className="text-[11px] text-stone-500 ml-1">
-              ({product.reviewCount})
-            </span>
+            <span className="text-[11px] text-stone-500 ml-1">({product.reviewCount})</span>
           </div>
         </div>
 
-        {/* Action Button */}
         <button
+          type="button"
           onClick={handleQuickAdd}
           className="w-full bg-white border border-stone-800 text-stone-900 font-semibold text-xs sm:text-sm py-2.5 rounded-lg hover:bg-stone-900 hover:text-white transition duration-200 flex items-center justify-center gap-1.5"
         >

@@ -1,6 +1,6 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
-import { OrdersService } from '../orders/orders.service.js';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { OrdersService } from '../orders/orders.service.js';
 
 export interface VietQrRequest {
   orderCode: string;
@@ -68,7 +68,7 @@ export class PaymentService {
     };
   }
 
-  handleSepayWebhook(payload: SePayWebhookDto) {
+  async handleSepayWebhook(payload: SePayWebhookDto) {
     if (!payload.content) {
       throw new BadRequestException('Webhook payload thiếu nội dung chuyển khoản.');
     }
@@ -84,9 +84,10 @@ export class PaymentService {
 
     const orderCode = match[0].toUpperCase();
     try {
-      const updatedOrder = this.ordersService.markPaidByWebhook(
+      const updatedOrder = await this.ordersService.markPaidByWebhook(
         orderCode,
         payload.referenceCode || String(payload.id),
+        payload,
       );
       return {
         success: true,

@@ -1,0 +1,549 @@
+'use client';
+
+import React, { useRef, useState } from 'react';
+import {
+  MessageSquare,
+  X,
+  Send,
+  RotateCcw,
+  Sparkles,
+  Loader2,
+  ExternalLink,
+  ChevronRight,
+  Shirt,
+  Tag,
+  PackageSearch,
+  BadgePercent,
+  ShieldCheck,
+} from 'lucide-react';
+import { sendChatMessageApi } from '@/lib/api';
+import { ChatMessage, ChatProductSuggestion, Product } from '@/types';
+
+interface ChatWidgetProps {
+  products: Product[];
+  onOpenProduct: (product: Product) => void;
+}
+
+const SESSION_ID_KEY = 'fashionhub-chat-session-id';
+const MESSAGES_KEY = 'fashionhub-chat-v2-messages';
+
+const WELCOME_ACTIONS = [
+  {
+    icon: Shirt,
+    title: 'Tư vấn trang phục & size',
+    prompt: 'Tư vấn áo khoác Blazer nam',
+  },
+  {
+    icon: BadgePercent,
+    title: 'Tìm sản phẩm dưới 400k',
+    prompt: 'Tìm sản phẩm dưới 400k',
+  },
+  {
+    icon: Tag,
+    title: 'Ưu đãi & mã giảm giá',
+    prompt: 'Ưu đãi & mã giảm giá hiện có',
+  },
+  {
+    icon: PackageSearch,
+    title: 'Kiểm tra trạng thái đơn',
+    prompt: 'Kiểm tra đơn FH-20261120-891',
+  },
+];
+
+const QUICK_QUESTIONS = [
+  'Tư vấn áo khoác Blazer',
+  'Sản phẩm dưới 400k',
+  'Ưu đãi & mã giảm giá',
+  'Kiểm tra đơn FH-20261120-891',
+];
+
+function createSessionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `fh-sess-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `fh-sess-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function createMessageId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function renderFormattedLine(line: string, lineIndex: number): React.ReactNode {
+  const tokenRegex =
+    /(\[[^\]]+\]\((?:https?:\/\/|\/t\/)[^)]+\)|(?:https?:\/\/|\/t\/)[^\s<>()]+|\*\*[^*]+\*\*|`[^`]+`)/g;
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+
+  for (const match of line.matchAll(tokenRegex)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      parts.push(line.slice(lastIndex, idx));
+    }
+
+    const token = match[0];
+    if (token.startsWith('[') && token.includes('](')) {
+      const splitIdx = token.indexOf('](');
+      const label = token.slice(1, splitIdx);
+      const url = token.slice(splitIdx + 2, -1);
+      parts.push(
+        <a
+          key={`${lineIndex}-${idx}`}
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 underline font-semibold text-amber-800 hover:text-amber-950 break-all"
+        >
+          <span>{label}</span>
+          <ExternalLink className="w-3 h-3 inline flex-shrink-0" />
+        </a>,
+      );
+    } else if (token.startsWith('http://') || token.startsWith('https://') || token.startsWith('/t/')) {
+      const cleanedUrl = token.replace(/[.,;!?]+$/, '');
+      const trailing = token.slice(cleanedUrl.length);
+      parts.push(
+        <React.Fragment key={`${lineIndex}-${idx}`}>
+          <a
+            href={cleanedUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 underline font-semibold text-amber-800 hover:text-amber-950 break-all"
+          >
+            <span>{cleanedUrl}</span>
+            <ExternalLink className="w-3 h-3 inline flex-shrink-0" />
+          </a>
+          {trailing}
+        </React.Fragment>,
+      );
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      parts.push(
+        <strong key={`${lineIndex}-${idx}`} className="font-semibold">
+          {token.slice(2, -2)}
+        </strong>,
+      );
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      parts.push(
+        <code
+          key={`${lineIndex}-${idx}`}
+          className="bg-stone-100 text-stone-900 px-1.5 py-0.5 rounded text-[11px] font-mono whitespace-nowrap"
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    }
+
+    lastIndex = idx + token.length;
+  }
+
+  if (lastIndex < line.length) {
+    parts.push(line.slice(lastIndex));
+  }
+
+  return parts.length > 0 ? parts : line;
+}
+
+function renderMessageContent(content: string): React.ReactNode {
+  const lines = content.split('\n');
+  return (
+    <div className="space-y-1.5">
+      {lines.map((line, i) => (
+        <p key={i} className="leading-relaxed whitespace-pre-wrap break-words">
+          {renderFormattedLine(line, i)}
+        </p>
+      ))}
+    </div>
+  );
+}
+
+export default function ChatWidget({ products, onOpenProduct }: ChatWidgetProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [sessionId, setSessionId] = useState('');
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const feedRef = useRef<HTMLDivElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+
+  const ensureSessionLoaded = (): { id: string; loadedMessages: ChatMessage[] } => {
+    if (sessionId) return { id: sessionId, loadedMessages: messages };
+
+    let storedId = '';
+    let storedMessages: ChatMessage[] = [];
+    try {
+      storedId = sessionStorage.getItem(SESSION_ID_KEY) || '';
+      const rawMsgs = sessionStorage.getItem(MESSAGES_KEY);
+      if (rawMsgs) {
+        const parsed = JSON.parse(rawMsgs) as ChatMessage[];
+        if (Array.isArray(parsed)) {
+          storedMessages = parsed;
+        }
+      }
+    } catch {
+      // Ignore storage failures
+    }
+
+    const nextId = storedId || createSessionId();
+    try {
+      sessionStorage.setItem(SESSION_ID_KEY, nextId);
+    } catch {
+      // Ignore storage failures
+    }
+    setSessionId(nextId);
+    setMessages(storedMessages);
+    return { id: nextId, loadedMessages: storedMessages };
+  };
+
+  const persistMessages = (nextMessages: ChatMessage[]) => {
+    try {
+      sessionStorage.setItem(MESSAGES_KEY, JSON.stringify(nextMessages.slice(-30)));
+    } catch {
+      // Ignore storage failures
+    }
+  };
+
+  const handleOpenChat = () => {
+    const { loadedMessages } = ensureSessionLoaded();
+    setIsOpen(true);
+    setTimeout(() => {
+      if (loadedMessages.length === 0) {
+        feedRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+      } else {
+        endRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }
+    }, 60);
+  };
+
+  const handleResetSession = () => {
+    const newId = createSessionId();
+    setSessionId(newId);
+    setMessages([]);
+    setInput('');
+    try {
+      sessionStorage.setItem(SESSION_ID_KEY, newId);
+      sessionStorage.setItem(MESSAGES_KEY, JSON.stringify([]));
+    } catch {
+      // Ignore storage failures
+    }
+    setTimeout(() => {
+      feedRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    }, 30);
+  };
+
+  const handleSend = async (overrideText?: string) => {
+    const text = (overrideText ?? input).trim();
+    if (!text || loading) return;
+
+    const { id: currentSessionId, loadedMessages } = ensureSessionLoaded();
+    const userMessage: ChatMessage = {
+      id: createMessageId('u'),
+      role: 'user',
+      content: text,
+    };
+
+    const nextMessages = [...loadedMessages, userMessage];
+    setMessages(nextMessages);
+    persistMessages(nextMessages);
+    if (!overrideText) setInput('');
+    setLoading(true);
+    setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
+
+    try {
+      const historyPayload = nextMessages
+        .slice(-10)
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      const res = await sendChatMessageApi(currentSessionId, historyPayload);
+
+      const botMessage: ChatMessage = {
+        id: createMessageId('a'),
+        role: 'assistant',
+        content: res.reply,
+        suggestedProducts: res.suggestedProducts,
+      };
+
+      const updated = [...nextMessages, botMessage];
+      setMessages(updated);
+      persistMessages(updated);
+    } catch {
+      const errorBotMessage: ChatMessage = {
+        id: createMessageId('err'),
+        role: 'assistant',
+        content:
+          'Hệ thống tư vấn đang tạm bận. Quý khách vui lòng thử lại sau giây lát hoặc liên hệ Hotline **(076) 238 235** để được hỗ trợ ngay.',
+      };
+      const updated = [...nextMessages, errorBotMessage];
+      setMessages(updated);
+      persistMessages(updated);
+    } finally {
+      setLoading(false);
+      setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 80);
+    }
+  };
+
+  const handleOpenSuggestedProduct = (suggestion: ChatProductSuggestion) => {
+    const matched = products.find((p) => p.id === suggestion.id || p.slug === suggestion.slug);
+    if (matched) {
+      onOpenProduct(matched);
+      return;
+    }
+    onOpenProduct({
+      id: suggestion.id,
+      name: suggestion.name,
+      slug: suggestion.slug,
+      category: suggestion.category,
+      categorySlug: 'do-nam',
+      basePrice: suggestion.basePrice,
+      originalPrice: suggestion.originalPrice,
+      discountBadge: suggestion.discountBadge,
+      rating: 5,
+      reviewCount: 0,
+      image: suggestion.image,
+      images: suggestion.image ? [suggestion.image] : [],
+      description: '',
+      material: '',
+      variants: [],
+      availableColors: [],
+      availableSizes: [],
+    });
+  };
+
+  const formatPrice = (price: number) => `${new Intl.NumberFormat('vi-VN').format(price)} đ`;
+
+  return (
+    <div className="fixed bottom-5 right-5 z-40">
+      {!isOpen ? (
+        <button
+          type="button"
+          onClick={handleOpenChat}
+          className="group flex items-center gap-3 bg-stone-950 hover:bg-stone-800 text-white pl-3.5 pr-5 py-3 rounded-full shadow-2xl border border-stone-800 transition transform hover:-translate-y-0.5"
+          aria-label="Mở trợ lý tư vấn Fashion Hub"
+        >
+          <span className="relative flex items-center justify-center w-9 h-9 rounded-full bg-[#E28A55] text-white shadow-inner">
+            <MessageSquare className="w-4 h-4" />
+            <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-stone-950" />
+          </span>
+          <div className="text-left">
+            <div className="text-xs font-bold tracking-wide leading-tight">Tư vấn FASHION HUB</div>
+            <div className="text-[11px] text-stone-300 leading-tight">Hỗ trợ trực tuyến 24/7</div>
+          </div>
+        </button>
+      ) : (
+        <div className="w-[calc(100vw-2rem)] sm:w-[400px] h-[590px] max-h-[84vh] bg-white rounded-2xl shadow-2xl border border-stone-200 flex flex-col overflow-hidden animate-scaleUp">
+          {/* Enterprise Brand Header */}
+          <div className="bg-stone-950 text-white px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="relative w-9 h-9 rounded-full bg-[#E28A55] flex items-center justify-center flex-shrink-0 shadow-sm">
+                <Sparkles className="w-4 h-4 text-white" />
+                <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-stone-950" />
+              </div>
+              <div className="min-w-0">
+                <div className="font-bold text-sm font-serif tracking-wider uppercase truncate">
+                  FASHION HUB
+                </div>
+                <div className="flex items-center gap-1.5 text-[11px] text-stone-300">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block" />
+                  <span className="truncate">Trợ lý mua sắm trực tuyến</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 flex-shrink-0">
+              <button
+                type="button"
+                onClick={handleResetSession}
+                className="p-2 text-stone-300 hover:text-white hover:bg-stone-800 rounded-full transition"
+                title="Cuộc trò chuyện mới"
+                aria-label="Cuộc trò chuyện mới"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsOpen(false)}
+                className="p-2 text-stone-300 hover:text-white hover:bg-stone-800 rounded-full transition"
+                title="Thu gọn"
+                aria-label="Đóng cửa sổ chat"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Messages Feed */}
+          <div ref={feedRef} className="flex-1 overflow-y-auto chat-scrollbar p-4 space-y-4 bg-[#FAF8F5]">
+            {/* Enterprise Greeting Card */}
+            <div className="bg-white rounded-2xl border border-stone-200/90 shadow-xs overflow-hidden">
+              <div className="bg-gradient-to-r from-[#F4EDE4] to-[#FAF7F2] px-4 py-3.5 border-b border-stone-200/70">
+                <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-[#C2410C]">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Chăm sóc khách hàng FASHION HUB</span>
+                </div>
+                <h4 className="text-sm font-bold text-stone-900 font-serif mt-1">
+                  Xin chào quý khách! Rất hân hạnh được phục vụ.
+                </h4>
+                <p className="text-xs text-stone-600 leading-relaxed mt-1">
+                  Tôi là trợ lý mua sắm của <strong>FASHION HUB</strong>. Quý khách cần tư vấn chọn trang phục,
+                  gợi ý size, kiểm tra ưu đãi hay theo dõi đơn hàng hôm nay ạ?
+                </p>
+              </div>
+
+              {messages.length === 0 && (
+                <div className="p-3 space-y-2">
+                  <div className="text-[11px] font-semibold text-stone-500 px-1">
+                    Chọn nhanh nhu cầu của quý khách:
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {WELCOME_ACTIONS.map((action) => {
+                      const Icon = action.icon;
+                      return (
+                        <button
+                          key={action.prompt}
+                          type="button"
+                          disabled={loading}
+                          onClick={() => void handleSend(action.prompt)}
+                          className="group flex items-center justify-between gap-2.5 w-full bg-stone-50 hover:bg-stone-950 hover:text-white text-stone-800 border border-stone-200/90 rounded-xl px-3 py-2 text-left transition"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="w-7 h-7 rounded-lg bg-white group-hover:bg-stone-800 border border-stone-200 group-hover:border-stone-700 flex items-center justify-center text-[#C2410C] group-hover:text-[#E28A55] flex-shrink-0 transition">
+                              <Icon className="w-3.5 h-3.5" />
+                            </span>
+                            <span className="text-xs font-medium truncate">{action.title}</span>
+                          </div>
+                          <ChevronRight className="w-3.5 h-3.5 text-stone-400 group-hover:text-white flex-shrink-0" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="pt-1 flex items-center gap-1.5 text-[11px] text-stone-500 px-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
+                    <span>Freeship đơn từ 500.000 đ • Đổi trả trong 7 ngày</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Conversation Messages */}
+            {messages.map((msg) => {
+              const isUser = msg.role === 'user';
+              return (
+                <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                  <div className={`flex items-end gap-2 max-w-[90%] ${isUser ? 'justify-end' : 'justify-start'}`}>
+                    {!isUser && (
+                      <div className="w-6 h-6 rounded-full bg-stone-950 text-white text-[9px] font-serif font-bold flex items-center justify-center flex-shrink-0 mb-0.5">
+                        FH
+                      </div>
+                    )}
+                    <div
+                      className={`rounded-2xl px-3.5 py-2.5 text-xs shadow-xs ${
+                        isUser
+                          ? 'bg-stone-950 text-white rounded-br-xs'
+                          : 'bg-white text-stone-800 border border-stone-200/80 rounded-bl-xs'
+                      }`}
+                    >
+                      {renderMessageContent(msg.content)}
+                    </div>
+                  </div>
+
+                  {/* Product Recommendation Cards */}
+                  {!isUser && msg.suggestedProducts && msg.suggestedProducts.length > 0 && (
+                    <div className="mt-2 ml-8 w-[84%] space-y-1.5">
+                      {msg.suggestedProducts.map((prod) => (
+                        <button
+                          key={prod.id}
+                          type="button"
+                          onClick={() => handleOpenSuggestedProduct(prod)}
+                          className="group w-full flex items-center gap-2.5 bg-white hover:bg-stone-50 border border-stone-200 hover:border-stone-400 rounded-xl p-2 text-left transition shadow-xs"
+                        >
+                          <img
+                            src={prod.image}
+                            alt={prod.name}
+                            className="w-11 h-12 rounded-lg object-cover flex-shrink-0 bg-stone-100"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className="text-xs font-semibold text-stone-900 truncate group-hover:text-amber-800 transition">
+                              {prod.name}
+                            </div>
+                            <div className="flex items-baseline gap-1.5 mt-0.5">
+                              <span className="text-[11px] font-bold text-[#C2410C]">
+                                {formatPrice(prod.basePrice)}
+                              </span>
+                              {prod.originalPrice > prod.basePrice && (
+                                <span className="text-[10px] text-stone-400 line-through">
+                                  {formatPrice(prod.originalPrice)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-stone-400 group-hover:text-stone-900 flex-shrink-0 transition" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {loading && (
+              <div className="flex items-end gap-2">
+                <div className="w-6 h-6 rounded-full bg-stone-950 text-white text-[9px] font-serif font-bold flex items-center justify-center flex-shrink-0">
+                  FH
+                </div>
+                <div className="bg-white border border-stone-200/80 rounded-2xl rounded-bl-xs px-3.5 py-2.5 text-xs text-stone-500 flex items-center gap-2 shadow-xs">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-stone-700" />
+                  <span>Đang kiểm tra thông tin...</span>
+                </div>
+              </div>
+            )}
+
+            <div ref={endRef} />
+          </div>
+
+          {/* Quick Customer Questions (shown after conversation starts) */}
+          {messages.length > 0 && (
+            <div className="px-3.5 py-2 bg-white border-t border-stone-100 flex flex-wrap items-center gap-1.5">
+              {QUICK_QUESTIONS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleSend(prompt)}
+                  className="text-[11px] bg-stone-50 hover:bg-stone-900 hover:text-white text-stone-700 border border-stone-200 font-medium px-2.5 py-1 rounded-full transition"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Message Input Bar */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSend();
+            }}
+            className="p-3 bg-white border-t border-stone-200 flex items-center gap-2"
+          >
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Nhập câu hỏi về sản phẩm, size, đơn hàng..."
+              disabled={loading}
+              className="flex-1 text-xs bg-stone-100/90 border border-stone-200 rounded-full px-4 py-2.5 text-stone-900 placeholder-stone-500 focus:outline-none focus:ring-2 focus:ring-stone-900 focus:bg-white transition"
+            />
+            <button
+              type="submit"
+              disabled={loading || !input.trim()}
+              className="bg-stone-950 hover:bg-stone-800 disabled:opacity-45 text-white p-2.5 rounded-full transition flex-shrink-0 shadow-sm"
+              aria-label="Gửi tin nhắn"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

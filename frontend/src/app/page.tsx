@@ -1,43 +1,111 @@
 'use client';
 
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Header from '@/components/Header';
 import HeroBanner from '@/components/HeroBanner';
 import Categories from '@/components/Categories';
 import ProductCard from '@/components/ProductCard';
 import ProductDetailModal from '@/components/ProductDetailModal';
 import CartDrawer from '@/components/CartDrawer';
+import OrderLookupModal from '@/components/OrderLookupModal';
+import ChatWidget from '@/components/ChatWidget';
 import Footer from '@/components/Footer';
 import { mockCategories, mockProducts } from '@/data/mockProducts';
-import { Product } from '@/types';
-import { Sparkles, TrendingUp, ShieldCheck, Truck, RefreshCw, Headphones } from 'lucide-react';
+import { fetchCategoriesApi, fetchProductsApi } from '@/lib/api';
+import { Category, Product } from '@/types';
+import { TrendingUp, ShieldCheck, Truck, RefreshCw, Headphones } from 'lucide-react';
 
 export default function HomePage() {
+  const [categories, setCategories] = useState<Category[]>(mockCategories);
+  const [products, setProducts] = useState<Product[]>(mockProducts);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeSearch, setActiveSearch] = useState('');
+  const [loadingProducts, setLoadingProducts] = useState(true);
+
   const [activeProductModal, setActiveProductModal] = useState<Product | null>(null);
+  const [lookupOpen, setLookupOpen] = useState(false);
+  const [latestOrderCode, setLatestOrderCode] = useState('FH-20261120-891');
   const productsRef = useRef<HTMLDivElement>(null);
 
-  // Filter products by selected category
-  const filteredProducts = useMemo(() => {
-    if (!selectedCategory) return mockProducts;
-    return mockProducts.filter((p) => p.categorySlug === selectedCategory);
-  }, [selectedCategory]);
+  useEffect(() => {
+    let cancelled = false;
+
+    async function syncCatalog() {
+      try {
+        const [cats, prodRes] = await Promise.all([
+          fetchCategoriesApi(),
+          fetchProductsApi({ category: selectedCategory, search: activeSearch }),
+        ]);
+        if (cancelled) return;
+        setCategories(cats);
+        setProducts(prodRes.data);
+      } catch {
+        if (cancelled) return;
+        let local = mockProducts;
+        if (selectedCategory) {
+          local = local.filter((p) => p.categorySlug === selectedCategory);
+        }
+        if (activeSearch.trim()) {
+          const q = activeSearch.trim().toLowerCase();
+          local = local.filter(
+            (p) =>
+              p.name.toLowerCase().includes(q) ||
+              p.description.toLowerCase().includes(q) ||
+              p.category.toLowerCase().includes(q),
+          );
+        }
+        setCategories(mockCategories);
+        setProducts(local);
+      } finally {
+        if (!cancelled) {
+          setLoadingProducts(false);
+        }
+      }
+    }
+
+    void syncCatalog();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCategory, activeSearch]);
 
   const scrollToProducts = () => {
     productsRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
 
+  const applyCategoryFilter = (slug: string | null, scroll = false) => {
+    setLoadingProducts(true);
+    setSelectedCategory(slug);
+    if (scroll) scrollToProducts();
+  };
+
+  const handleSearchSubmit = () => {
+    setLoadingProducts(true);
+    setActiveSearch(searchQuery);
+    scrollToProducts();
+  };
+
   return (
     <div className="min-h-screen bg-stone-50/50 flex flex-col font-sans">
       {/* 1. Sticky Navigation Header */}
-      <Header />
+      <Header
+        searchQuery={searchQuery}
+        onSearchChange={(val) => {
+          setSearchQuery(val);
+          if (!val.trim()) setActiveSearch('');
+        }}
+        onSearchSubmit={handleSearchSubmit}
+        onSelectCategory={(slug) => applyCategoryFilter(slug, true)}
+        onOpenOrderLookup={() => setLookupOpen(true)}
+      />
 
-      {/* 2. Hero Banner (BST Thu Đông 2026 - Giảm đến 30%) */}
+      {/* 2. Hero Banner */}
       <HeroBanner onExploreClick={scrollToProducts} />
 
-      {/* 3. Featured Categories (Đồ Nam, Đồ Nữ, Phụ kiện, Bộ mặc nhà) */}
+      {/* 3. Featured Categories */}
       <Categories
-        categories={mockCategories}
+        categories={categories}
         selectedCategory={selectedCategory}
         onSelectCategory={setSelectedCategory}
       />
@@ -89,8 +157,8 @@ export default function HomePage() {
         </div>
       </section>
 
-      {/* 4. Best Sellers Section (Sản phẩm bán chạy) */}
-      <section ref={productsRef} className="py-12 sm:py-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex-1">
+      {/* 4. Products Section */}
+      <section ref={productsRef} className="py-12 sm:py-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex-1 w-full">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between mb-8 gap-4">
           <div>
             <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-700 uppercase tracking-widest mb-1">
@@ -99,14 +167,16 @@ export default function HomePage() {
             </div>
             <h2 className="text-2xl sm:text-3xl font-extrabold text-stone-900 tracking-tight font-serif">
               {selectedCategory
-                ? `Danh mục: ${mockCategories.find((c) => c.slug === selectedCategory)?.name}`
-                : 'Sản phẩm bán chạy'}
+                ? `Danh mục: ${categories.find((c) => c.slug === selectedCategory)?.name ?? selectedCategory}`
+                : activeSearch
+                  ? `Kết quả tìm kiếm: "${activeSearch}"`
+                  : 'Sản phẩm bán chạy'}
             </h2>
           </div>
 
-          {/* Quick Filter Tabs */}
           <div className="flex items-center gap-2 overflow-x-auto pb-2 sm:pb-0">
             <button
+              type="button"
               onClick={() => setSelectedCategory(null)}
               className={`text-xs px-4 py-2 rounded-full font-semibold transition ${
                 selectedCategory === null
@@ -116,9 +186,10 @@ export default function HomePage() {
             >
               Tất cả
             </button>
-            {mockCategories.map((cat) => (
+            {categories.map((cat) => (
               <button
                 key={cat.id}
+                type="button"
                 onClick={() => setSelectedCategory(cat.slug)}
                 className={`text-xs px-4 py-2 rounded-full font-semibold transition whitespace-nowrap ${
                   selectedCategory === cat.slug
@@ -132,20 +203,45 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* Product Cards Grid */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
-          {filteredProducts.map((product) => (
-            <ProductCard
-              key={product.id}
-              product={product}
-              onOpenDetail={(p) => setActiveProductModal(p)}
-            />
-          ))}
-        </div>
+        {loadingProducts ? (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
+            {[...Array(4)].map((_, i) => (
+              <div
+                key={i}
+                className="aspect-[3/4] rounded-2xl bg-stone-200/70 animate-pulse"
+              />
+            ))}
+          </div>
+        ) : products.length === 0 ? (
+          <div className="bg-white border border-stone-200 rounded-2xl p-10 text-center space-y-3">
+            <p className="text-sm text-stone-600">Không tìm thấy sản phẩm phù hợp.</p>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCategory(null);
+                setSearchQuery('');
+                setActiveSearch('');
+              }}
+              className="text-xs font-bold bg-stone-950 text-white px-5 py-2.5 rounded-full"
+            >
+              Xem toàn bộ sản phẩm
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
+            {products.map((product) => (
+              <ProductCard
+                key={product.id}
+                product={product}
+                onOpenDetail={(p) => setActiveProductModal(p)}
+              />
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Secondary Promo Banner */}
-      <section className="bg-stone-900 text-white py-12 px-4 sm:px-6 lg:px-8 mb-12 max-w-7xl mx-auto rounded-3xl overflow-hidden relative shadow-xl">
+      <section className="bg-stone-900 text-white py-12 px-4 sm:px-6 lg:px-8 mb-12 max-w-7xl mx-auto rounded-3xl overflow-hidden relative shadow-xl w-full">
         <div className="relative z-10 max-w-2xl space-y-4">
           <span className="bg-[#E28A55] text-white text-[11px] font-bold px-3 py-1 rounded-full uppercase tracking-wider">
             ƯU ĐÃI ĐỘC QUYỀN ONLINE
@@ -154,10 +250,12 @@ export default function HomePage() {
             Giảm thêm 10% cho đơn hàng đầu tiên
           </h3>
           <p className="text-stone-300 text-sm leading-relaxed">
-            Áp dụng mã <strong className="text-white underline">FASHIONHUB</strong> tại trang thanh toán. Hỗ trợ quét mã VietQR tự động khớp đơn trong 3 giây.
+            Áp dụng mã <strong className="text-white underline">FASHIONHUB</strong> tại trang thanh toán. Hỗ trợ quét
+            mã VietQR tự động khớp đơn trong 3 giây.
           </p>
           <div className="pt-2">
             <button
+              type="button"
               onClick={scrollToProducts}
               className="bg-white text-stone-950 hover:bg-stone-200 font-bold text-xs sm:text-sm px-6 py-3 rounded-full transition shadow-md"
             >
@@ -168,16 +266,34 @@ export default function HomePage() {
         <div className="absolute -right-10 -bottom-10 w-96 h-96 bg-stone-800/50 rounded-full blur-3xl pointer-events-none"></div>
       </section>
 
-      {/* 5. Product Detail Modal (PDP) */}
+      {/* 5. Product Detail Modal */}
       <ProductDetailModal
         product={activeProductModal}
         onClose={() => setActiveProductModal(null)}
       />
 
       {/* 6. Slide-out Cart Drawer */}
-      <CartDrawer />
+      <CartDrawer
+        onOrderCreated={(orderCode) => {
+          setLatestOrderCode(orderCode);
+        }}
+      />
 
-      {/* 7. Footer */}
+      {/* 7. Order Lookup Modal */}
+      <OrderLookupModal
+        key={latestOrderCode}
+        isOpen={lookupOpen}
+        initialOrderCode={latestOrderCode}
+        onClose={() => setLookupOpen(false)}
+      />
+
+      {/* 8. Floating AI Chatbot Widget */}
+      <ChatWidget
+        products={products}
+        onOpenProduct={(p) => setActiveProductModal(p)}
+      />
+
+      {/* 9. Footer */}
       <Footer />
     </div>
   );

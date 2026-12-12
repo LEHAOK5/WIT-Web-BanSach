@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { DatabaseService } from '../../database/database.service.js';
 import { FilterProductDto } from './dto/filter-product.dto.js';
 
 export interface ProductVariant {
@@ -42,227 +43,247 @@ export interface Category {
   itemCount: number;
 }
 
+interface CategoryRow {
+  id: string;
+  name: string;
+  slug: string;
+  image_url: string | null;
+  item_count: number | string | null;
+  active_product_count: string;
+}
+
+interface ProductRow {
+  id: string;
+  name: string;
+  slug: string;
+  category_name: string | null;
+  category_slug: string | null;
+  base_price: string | number;
+  original_price: string | number;
+  discount_badge: string | null;
+  rating_avg: string | number | null;
+  rating_count: number | string | null;
+  image_url: string | null;
+  images: string[] | null;
+  description: string | null;
+  material: string | null;
+  available_colors: { name: string; hex: string }[] | null;
+  available_sizes: string[] | null;
+  created_at: Date | string;
+}
+
+interface VariantRow {
+  id: string;
+  product_id: string;
+  sku: string;
+  color: string;
+  color_hex: string;
+  size: string;
+  price: string | number;
+  original_price: string | number;
+  stock_quantity: number | string;
+  image_url: string | null;
+}
+
+const SORT_CLAUSE: Record<string, string> = {
+  price_asc: 'p.base_price ASC, p.created_at DESC',
+  price_desc: 'p.base_price DESC, p.created_at DESC',
+  rating: 'p.rating_avg DESC, p.rating_count DESC',
+  newest: 'p.created_at DESC',
+};
+
 @Injectable()
 export class ProductsService {
-  private categories: Category[] = [
-    {
-      id: 'cat-1',
-      name: 'Đồ Nam',
-      slug: 'do-nam',
-      image: 'https://images.unsplash.com/photo-1507679799987-c73779587ccf?auto=format&fit=crop&q=80&w=500',
-      itemCount: 124,
-    },
-    {
-      id: 'cat-2',
-      name: 'Đồ Nữ',
-      slug: 'do-nu',
-      image: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=500',
-      itemCount: 198,
-    },
-    {
-      id: 'cat-3',
-      name: 'Phụ kiện',
-      slug: 'phu-kien',
-      image: 'https://images.unsplash.com/photo-1584917865442-de89df76afd3?auto=format&fit=crop&q=80&w=500',
-      itemCount: 65,
-    },
-    {
-      id: 'cat-4',
-      name: 'Bộ mặc nhà',
-      slug: 'bo-mac-nha',
-      image: 'https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&q=80&w=500',
-      itemCount: 42,
-    },
-  ];
+  constructor(private readonly db: DatabaseService) {}
 
-  private products: Product[] = [
-    {
-      id: 'prod-1',
-      name: 'Áo khoác Blazer Classic Nam',
-      slug: 'ao-khoac-blazer-classic-nam',
-      category: 'Đồ Nam',
-      categorySlug: 'do-nam',
-      basePrice: 459000,
-      originalPrice: 549000,
-      discountBadge: 'Bán chạy',
-      rating: 5,
-      reviewCount: 128,
-      image: 'https://images.unsplash.com/photo-1594938298603-c8148c4dae35?auto=format&fit=crop&q=80&w=600',
-      images: [
-        'https://images.unsplash.com/photo-1594938298603-c8148c4dae35?auto=format&fit=crop&q=80&w=800',
-        'https://images.unsplash.com/photo-1507679799987-c73779587ccf?auto=format&fit=crop&q=80&w=800',
-        'https://images.unsplash.com/photo-1617137984095-74e4e5e3613f?auto=format&fit=crop&q=80&w=800',
-      ],
-      description: 'Áo khoác Blazer Classic Nam, phom dáng Hàn Quốc trẻ trung hiện đại, đệm vai tinh tế, tôn dáng người mặc.',
-      material: 'Vải tuyết mưa cao cấp 2 lớp, chống nhăn, lót lụa mềm mại thoáng khí.',
-      availableColors: [
-        { name: 'Be', hex: '#C4A482' },
-        { name: 'Đen', hex: '#1C1917' },
-        { name: 'Xám đậm', hex: '#44403C' },
-      ],
-      availableSizes: ['S', 'M', 'L', 'XL'],
-      variants: [
-        {
-          id: 'var-1',
-          sku: 'BLZ-BEI-S',
-          color: 'Be',
-          colorHex: '#C4A482',
-          size: 'S',
-          price: 459000,
-          originalPrice: 549000,
-          stock: 15,
-          image: 'https://images.unsplash.com/photo-1594938298603-c8148c4dae35?auto=format&fit=crop&q=80&w=600',
-        },
-        {
-          id: 'var-2',
-          sku: 'BLZ-BEI-M',
-          color: 'Be',
-          colorHex: '#C4A482',
-          size: 'M',
-          price: 459000,
-          originalPrice: 549000,
-          stock: 30,
-          image: 'https://images.unsplash.com/photo-1594938298603-c8148c4dae35?auto=format&fit=crop&q=80&w=600',
-        },
-        {
-          id: 'var-3',
-          sku: 'BLZ-BEI-L',
-          color: 'Be',
-          colorHex: '#C4A482',
-          size: 'L',
-          price: 459000,
-          originalPrice: 549000,
-          stock: 25,
-          image: 'https://images.unsplash.com/photo-1594938298603-c8148c4dae35?auto=format&fit=crop&q=80&w=600',
-        },
-      ],
-      createdAt: '2026-11-01T08:00:00Z',
-    },
-    {
-      id: 'prod-2',
-      name: 'Quần tây baggy nam xếp ly',
-      slug: 'quan-tay-baggy-nam',
-      category: 'Đồ Nam',
-      categorySlug: 'do-nam',
-      basePrice: 399000,
-      originalPrice: 469000,
-      discountBadge: 'Giảm 15%',
-      rating: 5,
-      reviewCount: 94,
-      image: 'https://images.unsplash.com/photo-1624378439575-d8705ad7ae80?auto=format&fit=crop&q=80&w=600',
-      images: ['https://images.unsplash.com/photo-1624378439575-d8705ad7ae80?auto=format&fit=crop&q=80&w=800'],
-      description: 'Quần tây baggy xếp ly phong cách tối giản, cạp chun nửa sau co giãn thoải mái, đứng phom tôn dáng.',
-      material: 'Vải Kaki dệt sợi Spandex co giãn nhẹ, không xù lông.',
-      availableColors: [
-        { name: 'Đen', hex: '#18181B' },
-        { name: 'Xám ghi', hex: '#71717A' },
-      ],
-      availableSizes: ['S', 'M', 'L', 'XL'],
-      variants: [],
-      createdAt: '2026-11-02T08:00:00Z',
-    },
-    {
-      id: 'prod-3',
-      name: 'Quần tây suông ống đứng tôn dáng',
-      slug: 'quan-tay-suong-ong-dung',
-      category: 'Đồ Nam',
-      categorySlug: 'do-nam',
-      basePrice: 359000,
-      originalPrice: 459000,
-      discountBadge: 'Giảm 22%',
-      rating: 5,
-      reviewCount: 76,
-      image: 'https://images.unsplash.com/photo-1479064555552-3ef4979f8908?auto=format&fit=crop&q=80&w=600',
-      images: ['https://images.unsplash.com/photo-1479064555552-3ef4979f8908?auto=format&fit=crop&q=80&w=800'],
-      description: 'Quần tây ống đứng thời trang, đường ly sắc sảo giúp đôi chân trông dài và thẳng hơn.',
-      material: 'Vải Wool pha Polyester chống nhăn, giữ nếp suốt cả ngày.',
-      availableColors: [
-        { name: 'Đen', hex: '#18181B' },
-        { name: 'Nâu cà phê', hex: '#451A03' },
-      ],
-      availableSizes: ['S', 'M', 'L', 'XL'],
-      variants: [],
-      createdAt: '2026-11-03T08:00:00Z',
-    },
-    {
-      id: 'prod-4',
-      name: 'Bộ mặc nhà cao cấp nỉ bông ấm áp',
-      slug: 'bo-mac-nha-cao-cap',
-      category: 'Bộ mặc nhà',
-      categorySlug: 'bo-mac-nha',
-      basePrice: 459000,
-      originalPrice: 489000,
-      discountBadge: 'Giảm 16%',
-      rating: 5,
-      reviewCount: 62,
-      image: 'https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&q=80&w=600',
-      images: ['https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&q=80&w=800'],
-      description: 'Set bộ mặc nhà mùa đông chất nỉ bông ấm áp, mềm mịn êm ái trên da, thiết kế thanh lịch.',
-      material: 'Nỉ bông lót lông cừu tổng hợp cao cấp, giữ ấm vượt trội.',
-      availableColors: [
-        { name: 'Be kem', hex: '#E7D7C1' },
-        { name: 'Nâu đất', hex: '#78350F' },
-      ],
-      availableSizes: ['S', 'M', 'L'],
-      variants: [],
-      createdAt: '2026-11-04T08:00:00Z',
-    },
-  ];
+  async findAllCategories(): Promise<Category[]> {
+    const res = await this.db.query<CategoryRow>(`
+      SELECT
+        c.id,
+        c.name,
+        c.slug,
+        c.image_url,
+        c.item_count,
+        COUNT(p.id) FILTER (WHERE p.is_active = TRUE)::text AS active_product_count
+      FROM categories c
+      LEFT JOIN products p ON p.category_id = c.id
+      GROUP BY c.id, c.name, c.slug, c.image_url, c.item_count, c.created_at
+      ORDER BY c.id ASC
+    `);
 
-  findAllCategories(): Category[] {
-    return this.categories;
+    return res.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      slug: row.slug,
+      image: row.image_url ?? '',
+      itemCount: Number(row.item_count) || Number(row.active_product_count) || 0,
+    }));
   }
 
-  findAll(filters: FilterProductDto): { total: number; data: Product[] } {
-    let result = [...this.products];
+  async findAll(filters: FilterProductDto): Promise<{ total: number; data: Product[] }> {
+    const conditions: string[] = ['p.is_active = TRUE'];
+    const params: unknown[] = [];
 
-    // Filter category
     if (filters.category) {
-      result = result.filter((p) => p.categorySlug === filters.category);
+      params.push(filters.category);
+      conditions.push(`c.slug = $${params.length}`);
     }
 
-    // Full-text search emulation
-    if (filters.search) {
-      const q = filters.search.toLowerCase().trim();
-      result = result.filter(
-        (p) =>
-          p.name.toLowerCase().includes(q) ||
-          p.description.toLowerCase().includes(q) ||
-          p.category.toLowerCase().includes(q)
+    if (filters.search?.trim()) {
+      params.push(`%${filters.search.trim()}%`);
+      const idx = params.length;
+      conditions.push(
+        `(p.name ILIKE $${idx} OR COALESCE(p.description, '') ILIKE $${idx} OR COALESCE(c.name, '') ILIKE $${idx})`,
       );
     }
 
-    // Price range
     if (filters.minPrice !== undefined) {
-      result = result.filter((p) => p.basePrice >= filters.minPrice!);
-    }
-    if (filters.maxPrice !== undefined) {
-      result = result.filter((p) => p.basePrice <= filters.maxPrice!);
+      params.push(filters.minPrice);
+      conditions.push(`p.base_price >= $${params.length}`);
     }
 
-    // Sort
-    if (filters.sort === 'price_asc') {
-      result.sort((a, b) => a.basePrice - b.basePrice);
-    } else if (filters.sort === 'price_desc') {
-      result.sort((a, b) => b.basePrice - a.basePrice);
-    } else if (filters.sort === 'rating') {
-      result.sort((a, b) => b.rating - a.rating);
-    } else {
-      // newest
-      result.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    if (filters.maxPrice !== undefined) {
+      params.push(filters.maxPrice);
+      conditions.push(`p.base_price <= $${params.length}`);
     }
+
+    const orderBy = SORT_CLAUSE[filters.sort ?? 'newest'] ?? SORT_CLAUSE.newest;
+    const whereSql = conditions.join(' AND ');
+
+    const res = await this.db.query<ProductRow>(
+      `
+      SELECT
+        p.id,
+        p.name,
+        p.slug,
+        c.name AS category_name,
+        c.slug AS category_slug,
+        p.base_price,
+        p.original_price,
+        p.discount_badge,
+        p.rating_avg,
+        p.rating_count,
+        p.image_url,
+        p.images,
+        p.description,
+        p.material,
+        p.available_colors,
+        p.available_sizes,
+        p.created_at
+      FROM products p
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE ${whereSql}
+      ORDER BY ${orderBy}
+      `,
+      params,
+    );
+
+    const variantsByProduct = await this.loadVariantsMap(res.rows.map((r) => r.id));
+    const data = res.rows.map((row) => this.mapProduct(row, variantsByProduct.get(row.id) ?? []));
 
     return {
-      total: result.length,
-      data: result,
+      total: data.length,
+      data,
     };
   }
 
-  findOne(idOrSlug: string): Product {
-    const product = this.products.find((p) => p.id === idOrSlug || p.slug === idOrSlug);
-    if (!product) {
+  async findOne(idOrSlug: string): Promise<Product> {
+    const res = await this.db.query<ProductRow>(
+      `
+      SELECT
+        p.id,
+        p.name,
+        p.slug,
+        c.name AS category_name,
+        c.slug AS category_slug,
+        p.base_price,
+        p.original_price,
+        p.discount_badge,
+        p.rating_avg,
+        p.rating_count,
+        p.image_url,
+        p.images,
+        p.description,
+        p.material,
+        p.available_colors,
+        p.available_sizes,
+        p.created_at
+      FROM products p
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE (p.id = $1 OR p.slug = $1) AND p.is_active = TRUE
+      LIMIT 1
+      `,
+      [idOrSlug],
+    );
+
+    const row = res.rows[0];
+    if (!row) {
       throw new NotFoundException(`Không tìm thấy sản phẩm với mã hoặc đường dẫn: "${idOrSlug}"`);
     }
-    return product;
+
+    const variantsByProduct = await this.loadVariantsMap([row.id]);
+    return this.mapProduct(row, variantsByProduct.get(row.id) ?? []);
+  }
+
+  private async loadVariantsMap(productIds: string[]): Promise<Map<string, ProductVariant[]>> {
+    const map = new Map<string, ProductVariant[]>();
+    if (productIds.length === 0) {
+      return map;
+    }
+
+    const res = await this.db.query<VariantRow>(
+      `
+      SELECT id, product_id, sku, color, color_hex, size, price, original_price, stock_quantity, image_url
+      FROM product_variants
+      WHERE product_id = ANY($1::text[])
+      ORDER BY created_at ASC, id ASC
+      `,
+      [productIds],
+    );
+
+    for (const v of res.rows) {
+      const list = map.get(v.product_id) ?? [];
+      list.push({
+        id: v.id,
+        sku: v.sku,
+        color: v.color,
+        colorHex: v.color_hex,
+        size: v.size,
+        price: Number(v.price),
+        originalPrice: Number(v.original_price),
+        stock: Number(v.stock_quantity),
+        image: v.image_url ?? '',
+      });
+      map.set(v.product_id, list);
+    }
+
+    return map;
+  }
+
+  private mapProduct(row: ProductRow, variants: ProductVariant[]): Product {
+    const images = Array.isArray(row.images) ? row.images : [];
+    const mainImage = row.image_url || images[0] || variants[0]?.image || '';
+
+    return {
+      id: row.id,
+      name: row.name,
+      slug: row.slug,
+      category: row.category_name ?? 'Khác',
+      categorySlug: row.category_slug ?? 'khac',
+      basePrice: Number(row.base_price),
+      originalPrice: Number(row.original_price),
+      discountBadge: row.discount_badge ?? undefined,
+      rating: Number(row.rating_avg ?? 5),
+      reviewCount: Number(row.rating_count ?? 0),
+      image: mainImage,
+      images: images.length > 0 ? images : mainImage ? [mainImage] : [],
+      description: row.description ?? '',
+      material: row.material ?? '',
+      availableColors: Array.isArray(row.available_colors) ? row.available_colors : [],
+      availableSizes: Array.isArray(row.available_sizes) ? row.available_sizes : [],
+      variants,
+      createdAt:
+        row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    };
   }
 }

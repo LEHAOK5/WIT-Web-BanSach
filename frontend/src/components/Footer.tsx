@@ -115,7 +115,7 @@ export default function Footer() {
         {/* Bottom Copyright */}
         <div className="pt-8 flex flex-col sm:flex-row items-center justify-between text-xs text-stone-500 gap-4">
           <div>
-            © 2026 FASHION HUB Inc. All rights reserved. Thiết kế chuẩn đặc tả báo cáo đồ án.
+            © 2026 FASHION HUB Inc. All rights reserved.
           </div>
           <div className="flex space-x-6">
             <a href="#" className="hover:text-stone-300">Điều khoản sử dụng</a>

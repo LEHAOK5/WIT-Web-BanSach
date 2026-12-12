@@ -13,12 +13,31 @@ interface CartState {
   addItem: (item: Omit<CartItem, 'id'>) => void;
   removeItem: (id: string) => void;
   updateQuantity: (id: string, quantity: number) => void;
+  setCoupon: (code: string, discountAmount: number) => void;
   applyCoupon: (code: string) => { success: boolean; message: string };
   removeCoupon: () => void;
   clearCart: () => void;
   getTotalItems: () => number;
   getSubtotal: () => number;
   getFinalTotal: () => number;
+}
+
+function recalculateDiscount(items: CartItem[], couponCode: string, currentDiscount: number): {
+  couponCode: string;
+  discountAmount: number;
+} {
+  if (!couponCode) return { couponCode: '', discountAmount: 0 };
+  const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  if (subtotal === 0) return { couponCode: '', discountAmount: 0 };
+
+  if (couponCode === 'FASHIONHUB' || couponCode === 'GIAM10') {
+    return { couponCode, discountAmount: Math.round(subtotal * 0.1) };
+  }
+  if (couponCode === 'FREESHIP') {
+    if (subtotal < 300000) return { couponCode: '', discountAmount: 0 };
+    return { couponCode, discountAmount: 30000 };
+  }
+  return { couponCode, discountAmount: currentDiscount };
 }
 
 export const useCartStore = create<CartState>()(
@@ -41,7 +60,7 @@ export const useCartStore = create<CartState>()(
         {
           id: 'cart-2',
           productId: 'prod-2',
-          name: 'Quần tây baggy nam',
+          name: 'Quần tây baggy nam xếp ly',
           slug: 'quan-tay-baggy-nam',
           image: 'https://images.unsplash.com/photo-1624378439575-d8705ad7ae80?auto=format&fit=crop&q=80&w=600',
           color: 'Đen',
@@ -66,27 +85,37 @@ export const useCartStore = create<CartState>()(
             (item) =>
               item.productId === newItem.productId &&
               item.color === newItem.color &&
-              item.size === newItem.size
+              item.size === newItem.size,
           );
 
+          let updated: CartItem[];
           if (existingIndex > -1) {
-            const updated = [...state.items];
-            updated[existingIndex].quantity += newItem.quantity;
-            return { items: updated, isOpen: true };
+            updated = state.items.map((item, idx) =>
+              idx === existingIndex
+                ? { ...item, quantity: Math.min(item.quantity + newItem.quantity, item.stock || 50) }
+                : item,
+            );
+          } else {
+            const uniqueId = `${newItem.productId}-${newItem.color}-${newItem.size}-${state.items.length + 1}`;
+            updated = [...state.items, { ...newItem, id: uniqueId }];
           }
 
-          const uniqueId = `${newItem.productId}-${newItem.color}-${newItem.size}-${Date.now()}`;
           return {
-            items: [...state.items, { ...newItem, id: uniqueId }],
+            items: updated,
             isOpen: true,
+            ...recalculateDiscount(updated, state.couponCode, state.discountAmount),
           };
         });
       },
 
       removeItem: (id) => {
-        set((state) => ({
-          items: state.items.filter((item) => item.id !== id),
-        }));
+        set((state) => {
+          const updated = state.items.filter((item) => item.id !== id);
+          return {
+            items: updated,
+            ...recalculateDiscount(updated, state.couponCode, state.discountAmount),
+          };
+        });
       },
 
       updateQuantity: (id, quantity) => {
@@ -94,12 +123,18 @@ export const useCartStore = create<CartState>()(
           get().removeItem(id);
           return;
         }
-        set((state) => ({
-          items: state.items.map((item) =>
-            item.id === id ? { ...item, quantity: Math.min(quantity, item.stock) } : item
-          ),
-        }));
+        set((state) => {
+          const updated = state.items.map((item) =>
+            item.id === id ? { ...item, quantity: Math.min(quantity, item.stock || 50) } : item,
+          );
+          return {
+            items: updated,
+            ...recalculateDiscount(updated, state.couponCode, state.discountAmount),
+          };
+        });
       },
+
+      setCoupon: (code, discountAmount) => set({ couponCode: code, discountAmount }),
 
       applyCoupon: (code) => {
         const cleanCode = code.trim().toUpperCase();
@@ -110,6 +145,10 @@ export const useCartStore = create<CartState>()(
           return { success: true, message: 'Áp dụng mã giảm giá 10% thành công!' };
         }
         if (cleanCode === 'FREESHIP') {
+          const subtotal = get().getSubtotal();
+          if (subtotal < 300000) {
+            return { success: false, message: 'Mã FREESHIP áp dụng cho đơn từ 300.000 đ.' };
+          }
           set({ couponCode: cleanCode, discountAmount: 30000 });
           return { success: true, message: 'Áp dụng mã miễn phí vận chuyển thành công!' };
         }
@@ -137,6 +176,6 @@ export const useCartStore = create<CartState>()(
     {
       name: 'fashionhub-cart-storage',
       skipHydration: true,
-    }
-  )
+    },
+  ),
 );

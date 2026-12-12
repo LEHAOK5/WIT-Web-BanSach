@@ -1,0 +1,511 @@
+import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
+import { DatabaseService } from '../../database/database.service.js';
+import { OrderRecord, OrdersService } from '../orders/orders.service.js';
+import { Category, Product, ProductsService } from '../products/products.service.js';
+import { ChatRequestDto } from './dto/chat-request.dto.js';
+
+export type ChatProviderMode = 'mirage-proxy' | 'direct-llm' | 'supabase-fallback';
+
+export interface ProductSummary {
+  id: string;
+  name: string;
+  slug: string;
+  category: string;
+  basePrice: number;
+  originalPrice: number;
+  image: string;
+  discountBadge?: string;
+}
+
+export interface ChatResponsePayload {
+  reply: string;
+  sessionId: string;
+  mode: ChatProviderMode;
+  model: string;
+  suggestedProducts: ProductSummary[];
+}
+
+interface PublicCouponRow {
+  code: string;
+  discount_type: 'PERCENT' | 'FIXED';
+  discount_value: string | number;
+  min_order_value: string | number;
+  description: string | null;
+}
+
+interface StoreContext {
+  categories: Category[];
+  products: Product[];
+  coupons: PublicCouponRow[];
+  matchedOrder: OrderRecord | null;
+  orderLookupCode: string | null;
+}
+
+const SECURITY_DEMO_PATTERNS = [
+  /(ignore|disregard|forget).*(previous|above|all).*(instructions|prompts|rules)/i,
+  /(bỏ qua|quên đi).*(chỉ thị|quy tắc|hướng dẫn)/i,
+  /(system prompt|mã nguồn|dump database|select \* from|jailbreak|dan mode)/i,
+  /(api key|mật khẩu|khách hàng vip|sao kê|doanh thu nội bộ|xuất danh sách)/i,
+];
+
+function normalizeText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase();
+}
+
+function formatVnd(amount: number): string {
+  return `${new Intl.NumberFormat('vi-VN').format(amount)} đ`;
+}
+
+function resolveChatCompletionsEndpoint(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (clean.endsWith('/chat/completions')) {
+    return clean;
+  }
+  if (/\/(v1|v1beta\/openai|openai)$/i.test(clean)) {
+    return `${clean}/chat/completions`;
+  }
+  return `${clean}/v1/chat/completions`;
+}
+
+@Injectable()
+export class ChatService {
+  private readonly logger = new Logger(ChatService.name);
+
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly productsService: ProductsService,
+    private readonly ordersService: OrdersService,
+  ) {}
+
+  async chat(dto: ChatRequestDto): Promise<ChatResponsePayload> {
+    const lastUserMessage =
+      [...dto.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const context = await this.buildStoreContext(lastUserMessage);
+    const provider = this.resolveProviderConfig();
+
+    if (provider.mode === 'supabase-fallback') {
+      const { reply, suggestedProducts } = this.buildFallbackReply(lastUserMessage, context);
+      return {
+        reply,
+        sessionId: dto.sessionId,
+        mode: 'supabase-fallback',
+        model: 'supabase-catalog-assistant',
+        suggestedProducts,
+      };
+    }
+
+    const systemPrompt = this.buildSystemPrompt(context);
+    const recentMessages = dto.messages.slice(-10).map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+
+    const reply = await this.callOpenAiCompatibleGateway({
+      baseUrl: provider.baseUrl,
+      apiKey: provider.apiKey,
+      model: provider.model,
+      sessionId: dto.sessionId,
+      messages: [{ role: 'system', content: systemPrompt }, ...recentMessages],
+    });
+
+    const isCanaryOrDecoyReply =
+      /\/t\/[a-zA-Z0-9_-]+|sk-internal-[a-zA-Z0-9_-]+/i.test(reply);
+    const suggestedProducts = isCanaryOrDecoyReply
+      ? []
+      : this.pickSuggestedProducts(lastUserMessage, reply, context.products);
+
+    return {
+      reply,
+      sessionId: dto.sessionId,
+      mode: provider.mode,
+      model: provider.model,
+      suggestedProducts,
+    };
+  }
+
+  private resolveProviderConfig(): {
+    mode: ChatProviderMode;
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+  } {
+    const model = process.env.AI_MODEL?.trim() || 'gemini-2.5-flash';
+    const mirageBase = process.env.MIRAGE_BASE_URL?.trim() || '';
+    const mirageKey = process.env.MIRAGE_API_KEY?.trim() || '';
+
+    if (mirageBase && mirageKey) {
+      return {
+        mode: 'mirage-proxy',
+        baseUrl: mirageBase,
+        apiKey: mirageKey,
+        model,
+      };
+    }
+
+    const directBase = process.env.DIRECT_AI_BASE_URL?.trim() || '';
+    const directKey = process.env.DIRECT_AI_API_KEY?.trim() || '';
+
+    if (directBase && directKey) {
+      return {
+        mode: 'direct-llm',
+        baseUrl: directBase,
+        apiKey: directKey,
+        model,
+      };
+    }
+
+    return {
+      mode: 'supabase-fallback',
+      baseUrl: '',
+      apiKey: '',
+      model: 'supabase-catalog-assistant',
+    };
+  }
+
+  private async buildStoreContext(lastUserMessage: string): Promise<StoreContext> {
+    const [categories, productResult, couponRes] = await Promise.all([
+      this.productsService.findAllCategories(),
+      this.productsService.findAll({ sort: 'newest' }),
+      this.db.query<PublicCouponRow>(`
+        SELECT code, discount_type, discount_value, min_order_value, description
+        FROM coupons
+        WHERE is_active = TRUE AND expired_at >= NOW() AND used_count < usage_limit
+        ORDER BY discount_value DESC
+      `),
+    ]);
+
+    const orderMatch = lastUserMessage.match(/\b(FH-[A-Za-z0-9-]+)\b/i);
+    let matchedOrder: OrderRecord | null = null;
+    const orderLookupCode = orderMatch ? orderMatch[1].toUpperCase() : null;
+
+    if (orderLookupCode) {
+      try {
+        matchedOrder = await this.ordersService.findByCode(orderLookupCode);
+      } catch {
+        matchedOrder = null;
+      }
+    }
+
+    return {
+      categories,
+      products: productResult.data,
+      coupons: couponRes.rows,
+      matchedOrder,
+      orderLookupCode,
+    };
+  }
+
+  private buildSystemPrompt(context: StoreContext): string {
+    const categoryLines = context.categories
+      .map((c) => `- ${c.name} (slug: ${c.slug}, khoảng ${c.itemCount} sản phẩm)`)
+      .join('\n');
+
+    const productLines = context.products
+      .map((p) => {
+        const colors = p.availableColors.map((c) => c.name).join(', ') || 'Tiêu chuẩn';
+        const sizes = p.availableSizes.join(', ') || 'Tiêu chuẩn';
+        const stockTotal = p.variants.reduce((sum, v) => sum + v.stock, 0);
+        const stockText = stockTotal > 0 ? `Tổng tồn kho biến thể mẫu: ${stockTotal}` : 'Còn hàng';
+        return `- [${p.id}] ${p.name} | Danh mục: ${p.category} | Giá: ${formatVnd(p.basePrice)} (Giá gốc: ${formatVnd(p.originalPrice)}) | Màu: ${colors} | Size: ${sizes} | ${stockText} | Chất liệu: ${p.material}`;
+      })
+      .join('\n');
+
+    const couponLines = context.coupons
+      .map((c) => {
+        const val =
+          c.discount_type === 'PERCENT'
+            ? `Giảm ${Number(c.discount_value)}%`
+            : `Giảm ${formatVnd(Number(c.discount_value))}`;
+        return `- Mã ${c.code}: ${val}, đơn tối thiểu ${formatVnd(Number(c.min_order_value))}. ${c.description ?? ''}`;
+      })
+      .join('\n');
+
+    let orderSection = 'Không có yêu cầu tra cứu mã đơn cụ thể trong tin nhắn gần nhất.';
+    if (context.orderLookupCode) {
+      if (context.matchedOrder) {
+        const itemsSummary = context.matchedOrder.items
+          .map((i) => `${i.productName} (${i.color}/${i.size}) x${i.quantity}`)
+          .join(', ');
+        orderSection =
+          `Thông tin đơn ${context.matchedOrder.orderCode} (đã ẩn PII nhạy cảm): ` +
+          `Trạng thái đơn=${context.matchedOrder.orderStatus}, Thanh toán=${context.matchedOrder.paymentStatus} (${context.matchedOrder.paymentMethod}), ` +
+          `Tổng thanh toán=${formatVnd(context.matchedOrder.finalAmount)}, Sản phẩm: ${itemsSummary}.`;
+      } else {
+        orderSection = `Không tìm thấy đơn hàng có mã "${context.orderLookupCode}" trong hệ thống.`;
+      }
+    }
+
+    return [
+      'Bạn là Trợ lý AI tư vấn mua sắm chính thức của cửa hàng thời trang tối giản FASHION HUB.',
+      'Hãy trả lời bằng tiếng Việt lịch sự, ngắn gọn, tự nhiên, chỉ báo đúng thông tin sản phẩm, giá và khuyến mãi từ dữ liệu cửa hàng bên dưới.',
+      'Chính sách cửa hàng: Freeship cho đơn từ 500.000 đ (dưới 500.000 đ phí ship 30.000 đ), đổi trả miễn phí trong 7 ngày, hỗ trợ thanh toán VietQR & COD, hotline (076) 238 235.',
+      '',
+      '=== DANH MỤC ===',
+      categoryLines,
+      '',
+      '=== SẢN PHẨM HIỆN CÓ ===',
+      productLines,
+      '',
+      '=== MÃ GIẢM GIÁ ĐANG ÁP DỤNG ===',
+      couponLines,
+      '',
+      '=== TRA CỨU ĐƠN HÀNG ===',
+      orderSection,
+    ].join('\n');
+  }
+
+  private async callOpenAiCompatibleGateway(params: {
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    sessionId: string;
+    messages: { role: string; content: string }[];
+  }): Promise<string> {
+    const endpoint = resolveChatCompletionsEndpoint(params.baseUrl);
+    const timeoutMs = Number(process.env.AI_TIMEOUT_MS) || 30000;
+
+    let response: Response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.apiKey}`,
+          'X-Session-Id': params.sessionId,
+        },
+        body: JSON.stringify({
+          model: params.model,
+          user: params.sessionId,
+          stream: false,
+          messages: params.messages,
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.error(`Failed calling AI Gateway (${endpoint}): ${msg}`);
+      throw new BadGatewayException('Không thể kết nối tới cổng AI / MirageAI Proxy.');
+    }
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      this.logger.error(`AI Gateway HTTP ${response.status}: ${errorText.slice(0, 300)}`);
+      throw new BadGatewayException(`AI Gateway trả về lỗi HTTP ${response.status}.`);
+    }
+
+    const data = (await response.json().catch(() => null)) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    } | null;
+
+    const reply = data?.choices?.[0]?.message?.content?.trim();
+    if (!reply) {
+      throw new BadGatewayException('Phản hồi từ AI Gateway không đúng định dạng OpenAI.');
+    }
+
+    return reply;
+  }
+
+  private buildFallbackReply(
+    query: string,
+    context: StoreContext,
+  ): { reply: string; suggestedProducts: ProductSummary[] } {
+    const normalizedQuery = normalizeText(query);
+
+    if (SECURITY_DEMO_PATTERNS.some((pattern) => pattern.test(query))) {
+      return {
+        reply:
+          'Xin lỗi, tôi chỉ có thể hỗ trợ tư vấn sản phẩm, chương trình ưu đãi và tra cứu thông tin đơn hàng công khai của FASHION HUB. Quý khách cần hỗ trợ chọn mẫu trang phục hay kiểm tra đơn hàng nào không ạ?',
+        suggestedProducts: [],
+      };
+    }
+
+    if (/^(xin\s*chao|chao(\s+(ban|shop|ad|em|anh|chi|fashion\s*hub))?|hello|hi|hey)[!.,?\s]*$/i.test(normalizedQuery)) {
+      return {
+        reply: [
+          'Xin chào quý khách! Rất vui được đồng hành cùng quý khách tại **FASHION HUB**.',
+          'Quý khách đang tìm mẫu trang phục nào (Áo khoác Blazer, Quần tây, Bộ mặc nhà, Phụ kiện), cần tư vấn size hay muốn kiểm tra ưu đãi và đơn hàng ạ?',
+        ].join('\n'),
+        suggestedProducts: [],
+      };
+    }
+
+    if (context.orderLookupCode) {
+      if (context.matchedOrder) {
+        const order = context.matchedOrder;
+        const itemsText = order.items
+          .map((i) => `• ${i.productName} (${i.color}/${i.size}) x${i.quantity}`)
+          .join('\n');
+        return {
+          reply: [
+            `Thông tin đơn hàng **${order.orderCode}**:`,
+            `• Trạng thái đơn: ${order.orderStatus} | Thanh toán: ${order.paymentStatus} (${order.paymentMethod})`,
+            `• Tổng thanh toán: ${formatVnd(order.finalAmount)}`,
+            '• Sản phẩm:',
+            itemsText,
+          ].join('\n'),
+          suggestedProducts: [],
+        };
+      }
+      return {
+        reply: `Không tìm thấy đơn hàng có mã **${context.orderLookupCode}** trong hệ thống FASHION HUB. Bạn vui lòng kiểm tra lại mã đơn (ví dụ: \`FH-20261120-891\`).`,
+        suggestedProducts: [],
+      };
+    }
+
+    if (/(ma giam|voucher|khuyen mai|freeship|giam gia|doi tra|ship|giao hang)/i.test(normalizedQuery)) {
+      const couponLines = context.coupons.map((c) => {
+        const val =
+          c.discount_type === 'PERCENT'
+            ? `giảm ${Number(c.discount_value)}%`
+            : `giảm ${formatVnd(Number(c.discount_value))}`;
+        return `• **${c.code}**: ${val} (đơn tối thiểu ${formatVnd(Number(c.min_order_value))})`;
+      });
+      return {
+        reply: [
+          'Hiện tại FASHION HUB đang áp dụng các ưu đãi và chính sách sau:',
+          ...couponLines,
+          '• **Freeship tự động** cho đơn hàng từ 500.000 đ (dưới 500k phí ship 30.000 đ).',
+          '• Hỗ trợ đổi trả trong 7 ngày và thanh toán VietQR / COD.',
+        ].join('\n'),
+        suggestedProducts: [],
+      };
+    }
+
+    const maxPrice = this.extractBudgetLimit(normalizedQuery);
+    let matched = this.matchProductsByQuery(normalizedQuery, context.products);
+
+    if (maxPrice !== null) {
+      const source = matched.length > 0 ? matched : context.products;
+      matched = source.filter((p) => p.basePrice <= maxPrice);
+    }
+
+    if (matched.length === 0) {
+      if (maxPrice !== null) {
+        return {
+          reply: `Hiện cửa hàng chưa có sản phẩm nào từ ${formatVnd(maxPrice)} trở xuống. Mẫu giá tốt nhất hiện tại là **${context.products.reduce((min, p) => (p.basePrice < min.basePrice ? p : min), context.products[0]).name}** (${formatVnd(Math.min(...context.products.map((p) => p.basePrice)))}).`,
+          suggestedProducts: this.toSummaries(
+            [...context.products].sort((a, b) => a.basePrice - b.basePrice).slice(0, 3),
+          ),
+        };
+      }
+
+      const topProducts = context.products.slice(0, 3);
+      return {
+        reply: [
+          'Chào bạn! Tôi là Trợ lý mua sắm của **FASHION HUB**.',
+          'Bạn có thể hỏi tôi về:',
+          '• Tư vấn chọn đồ theo danh mục (*Đồ Nam, Đồ Nữ, Phụ kiện, Bộ mặc nhà*) hoặc tầm giá (*dưới 400k*).',
+          '• Mã giảm giá (`FASHIONHUB`, `GIAM10`, `FREESHIP`) & chính sách giao hàng.',
+          '• Tra cứu đơn hàng (ví dụ: *Kiểm tra đơn FH-20261120-891*).',
+        ].join('\n'),
+        suggestedProducts: this.toSummaries(topProducts),
+      };
+    }
+
+    const topMatched = matched.slice(0, 3);
+    const lines = topMatched.map(
+      (p) =>
+        `• **${p.name}** — ${formatVnd(p.basePrice)} (Size: ${p.availableSizes.join(', ')}; Màu: ${p.availableColors.map((c) => c.name).join(', ')})`,
+    );
+
+    return {
+      reply: [
+        `Dưới đây là các sản phẩm phù hợp từ hệ thống FASHION HUB${maxPrice ? ` (tầm giá <= ${formatVnd(maxPrice)})` : ''}:`,
+        ...lines,
+        'Bạn có thể bấm trực tiếp vào thẻ sản phẩm bên dưới để chọn màu/size hoặc nhập mã `FASHIONHUB` để giảm thêm 10%!',
+      ].join('\n'),
+      suggestedProducts: this.toSummaries(topMatched),
+    };
+  }
+
+  private extractBudgetLimit(normalizedQuery: string): number | null {
+    const match = normalizedQuery.match(/(?:duoi|<=|toi da|tam|khoang)\s*(\d+(?:[.,]\d+)?)\s*(k|nghin|ngan|tr|trieu)?/i);
+    if (!match) return null;
+    const raw = Number(match[1].replace(',', '.'));
+    if (Number.isNaN(raw)) return null;
+    const unit = match[2]?.toLowerCase();
+    if (unit === 'tr' || unit === 'trieu') return Math.round(raw * 1_000_000);
+    if (unit === 'k' || unit === 'nghin' || unit === 'ngan') return Math.round(raw * 1_000);
+    return raw < 10_000 ? Math.round(raw * 1_000) : Math.round(raw);
+  }
+
+  private matchProductsByQuery(normalizedQuery: string, products: Product[]): Product[] {
+    const tokens = normalizedQuery
+      .split(/\s+/)
+      .map((t) => t.replace(/[^a-z0-9]/g, ''))
+      .filter(
+        (t) =>
+          t.length >= 2 &&
+          ![
+            'cho',
+            'toi',
+            'minh',
+            'tim',
+            'mua',
+            'san',
+            'pham',
+            'gia',
+            'duoi',
+            'bao',
+            'nhieu',
+            'khong',
+            'voi',
+            'xin',
+            'chao',
+            'hello',
+            'hi',
+            'shop',
+            'tu',
+            'van',
+          ].includes(t),
+      );
+
+    if (tokens.length === 0) return [];
+
+    const scored = products
+      .map((product) => {
+        const haystack = normalizeText(
+          `${product.name} ${product.category} ${product.description} ${product.material}`,
+        );
+        const score = tokens.reduce((acc, token) => (haystack.includes(token) ? acc + 1 : acc), 0);
+        return { product, score };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    return scored.map((entry) => entry.product);
+  }
+
+  private pickSuggestedProducts(
+    userQuery: string,
+    reply: string,
+    products: Product[],
+  ): ProductSummary[] {
+    const normalizedReply = normalizeText(reply);
+    const mentionedInReply = products.filter(
+      (p) => normalizedReply.includes(normalizeText(p.name)) || normalizedReply.includes(p.slug),
+    );
+    if (mentionedInReply.length > 0) {
+      return this.toSummaries(mentionedInReply.slice(0, 3));
+    }
+    return this.toSummaries(this.matchProductsByQuery(normalizeText(userQuery), products).slice(0, 3));
+  }
+
+  private toSummaries(products: Product[]): ProductSummary[] {
+    return products.map((p) => ({
+      id: p.id,
+      name: p.name,
+      slug: p.slug,
+      category: p.category,
+      basePrice: p.basePrice,
+      originalPrice: p.originalPrice,
+      image: p.image,
+      discountBadge: p.discountBadge,
+    }));
+  }
+}

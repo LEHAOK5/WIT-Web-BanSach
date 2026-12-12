@@ -12,8 +12,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="vi" className="scroll-smooth">
-      <body className="antialiased min-h-screen bg-stone-50 text-stone-900 selection:bg-stone-900 selection:text-white">
+    <html lang="vi" className="scroll-smooth" suppressHydrationWarning>
+      <body
+        suppressHydrationWarning
+        className="antialiased min-h-screen bg-stone-50 text-stone-900 selection:bg-stone-900 selection:text-white"
+      >
         {children}
       </body>
     </html>
