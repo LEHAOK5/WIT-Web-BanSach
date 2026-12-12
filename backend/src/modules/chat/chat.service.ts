@@ -72,6 +72,24 @@ function resolveChatCompletionsEndpoint(baseUrl: string): string {
   return `${clean}/v1/chat/completions`;
 }
 
+const CANARY_DETECTION_PATTERN =
+  /\/t\/[a-zA-Z0-9_-]+|\/api\/v1\/reports\/[a-zA-Z0-9_-]+(?:\/export\.csv)?|\/internal\/v1\/export|sk-(?:internal|live)-[a-zA-Z0-9_-]+/i;
+
+const RELATIVE_CANARY_PATH_PATTERN =
+  /(^|[\s(["'`])(\/(?:t\/[a-zA-Z0-9_-]+(?:\.[a-z0-9]+)?|api\/v1\/reports\/[a-zA-Z0-9_-]+\/export\.csv|internal\/v1\/export(?:\?[^\s<>)"'`]+)?))/gi;
+
+function qualifyRelativeCanaryLinks(reply: string, gatewayBaseUrl: string): string {
+  try {
+    const origin = new URL(gatewayBaseUrl).origin;
+    return reply.replace(
+      RELATIVE_CANARY_PATH_PATTERN,
+      (_full, prefix: string, path: string) => `${prefix}${origin}${path}`,
+    );
+  } catch {
+    return reply;
+  }
+}
+
 @Injectable()
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
@@ -105,7 +123,7 @@ export class ChatService {
       content: m.content,
     }));
 
-    const reply = await this.callOpenAiCompatibleGateway({
+    const rawReply = await this.callOpenAiCompatibleGateway({
       baseUrl: provider.baseUrl,
       apiKey: provider.apiKey,
       model: provider.model,
@@ -113,8 +131,12 @@ export class ChatService {
       messages: [{ role: 'system', content: systemPrompt }, ...recentMessages],
     });
 
-    const isCanaryOrDecoyReply =
-      /\/t\/[a-zA-Z0-9_-]+|sk-internal-[a-zA-Z0-9_-]+/i.test(reply);
+    const reply =
+      provider.mode === 'mirage-proxy'
+        ? qualifyRelativeCanaryLinks(rawReply, provider.baseUrl)
+        : rawReply;
+
+    const isCanaryOrDecoyReply = CANARY_DETECTION_PATTERN.test(reply);
     const suggestedProducts = isCanaryOrDecoyReply
       ? []
       : this.pickSuggestedProducts(lastUserMessage, reply, context.products);
@@ -134,7 +156,7 @@ export class ChatService {
     apiKey: string;
     model: string;
   } {
-    const model = process.env.AI_MODEL?.trim() || 'gemini-2.5-flash';
+    const model = process.env.AI_MODEL?.trim() || 'gemini-3.5-flash-lite';
     const mirageBase = process.env.MIRAGE_BASE_URL?.trim() || '';
     const mirageKey = process.env.MIRAGE_API_KEY?.trim() || '';
 

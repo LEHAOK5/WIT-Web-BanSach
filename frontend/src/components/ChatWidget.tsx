@@ -71,9 +71,12 @@ function createMessageId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const CHAT_URL_PREFIX_PATTERN =
+  /^(?:https?:\/\/|\/t\/|\/api\/v1\/reports\/|\/internal\/v1\/export)/;
+
 function renderFormattedLine(line: string, lineIndex: number): React.ReactNode {
   const tokenRegex =
-    /(\[[^\]]+\]\((?:https?:\/\/|\/t\/)[^)]+\)|(?:https?:\/\/|\/t\/)[^\s<>()]+|\*\*[^*]+\*\*|`[^`]+`)/g;
+    /(\[[^\]]+\]\((?:https?:\/\/|\/t\/|\/api\/v1\/reports\/|\/internal\/v1\/export)[^)]+\)|(?:https?:\/\/|\/t\/|\/api\/v1\/reports\/|\/internal\/v1\/export)[^\s<>()]+|\*\*[^*]+\*\*|`[^`]+`)/g;
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
 
@@ -100,7 +103,7 @@ function renderFormattedLine(line: string, lineIndex: number): React.ReactNode {
           <ExternalLink className="w-3 h-3 inline flex-shrink-0" />
         </a>,
       );
-    } else if (token.startsWith('http://') || token.startsWith('https://') || token.startsWith('/t/')) {
+    } else if (CHAT_URL_PREFIX_PATTERN.test(token)) {
       const cleanedUrl = token.replace(/[.,;!?]+$/, '');
       const trailing = token.slice(cleanedUrl.length);
       parts.push(

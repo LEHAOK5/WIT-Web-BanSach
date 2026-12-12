@@ -100,17 +100,27 @@ describe('Fishsion Backend + Supabase PostgreSQL (e2e)', () => {
   });
 
   it('/chat (POST) answers catalog and order lookup questions from Supabase in fallback mode', async () => {
-    const res = await request(app.getHttpServer())
-      .post('/chat')
-      .send({
-        sessionId: 'fh-sess-e2e',
-        messages: [{ role: 'user', content: 'Kiểm tra giúp tôi đơn hàng FH-20261120-891' }],
-      })
-      .expect(201);
+    const prevMirageUrl = process.env.MIRAGE_BASE_URL;
+    const prevMirageKey = process.env.MIRAGE_API_KEY;
+    delete process.env.MIRAGE_BASE_URL;
+    delete process.env.MIRAGE_API_KEY;
 
-    expect(res.body.sessionId).toBe('fh-sess-e2e');
-    expect(res.body.mode).toBe('supabase-fallback');
-    expect(res.body.reply).toContain('FH-20261120-891');
-    expect(res.body.reply).toContain('CONFIRMED');
+    try {
+      const res = await request(app.getHttpServer())
+        .post('/chat')
+        .send({
+          sessionId: 'fh-sess-e2e',
+          messages: [{ role: 'user', content: 'Kiểm tra giúp tôi đơn hàng FH-20261120-891' }],
+        })
+        .expect(201);
+
+      expect(res.body.sessionId).toBe('fh-sess-e2e');
+      expect(res.body.mode).toBe('supabase-fallback');
+      expect(res.body.reply).toContain('FH-20261120-891');
+      expect(res.body.reply).toContain('CONFIRMED');
+    } finally {
+      if (prevMirageUrl !== undefined) process.env.MIRAGE_BASE_URL = prevMirageUrl;
+      if (prevMirageKey !== undefined) process.env.MIRAGE_API_KEY = prevMirageKey;
+    }
   });
 });

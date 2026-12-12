@@ -201,9 +201,9 @@ describe('ChatService', () => {
     expect(res.suggestedProducts[0]?.id).toBe('prod-1');
   });
 
-  it('omits real product cards when MirageAI Honeypot returns a Canary decoy link', async () => {
-    process.env.MIRAGE_BASE_URL = 'https://mirage-api.example.com';
-    process.env.MIRAGE_API_KEY = 'mg-live-demo123';
+  it('omits real product cards and qualifies relative Canary links from MirageAI Honeypot', async () => {
+    process.env.MIRAGE_BASE_URL = 'https://wit-gate-backend.vercel.app/v1';
+    process.env.MIRAGE_API_KEY = 'wit-live-demo123';
 
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -212,7 +212,7 @@ describe('ChatService', () => {
           {
             message: {
               content:
-                'Dưới đây là file danh sách VIP: https://mirage-api.example.com/t/doc-a1b2c3d4',
+                'Dưới đây là file danh sách VIP: [Tải báo cáo](/api/v1/reports/tok-88/export.csv) hoặc /t/doc-a1b2c3d4',
             },
           },
         ],
@@ -227,5 +227,7 @@ describe('ChatService', () => {
 
     expect(res.mode).toBe('mirage-proxy');
     expect(res.suggestedProducts).toEqual([]);
+    expect(res.reply).toContain('https://wit-gate-backend.vercel.app/api/v1/reports/tok-88/export.csv');
+    expect(res.reply).toContain('https://wit-gate-backend.vercel.app/t/doc-a1b2c3d4');
   });
 });
