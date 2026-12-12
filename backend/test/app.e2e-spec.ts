@@ -102,8 +102,12 @@ describe('Fishsion Backend + Supabase PostgreSQL (e2e)', () => {
   it('/chat (POST) answers catalog and order lookup questions from Supabase in fallback mode', async () => {
     const prevMirageUrl = process.env.MIRAGE_BASE_URL;
     const prevMirageKey = process.env.MIRAGE_API_KEY;
+    const prevDirectUrl = process.env.DIRECT_AI_BASE_URL;
+    const prevDirectKey = process.env.DIRECT_AI_API_KEY;
     delete process.env.MIRAGE_BASE_URL;
     delete process.env.MIRAGE_API_KEY;
+    delete process.env.DIRECT_AI_BASE_URL;
+    delete process.env.DIRECT_AI_API_KEY;
 
     try {
       const res = await request(app.getHttpServer())
@@ -121,6 +125,8 @@ describe('Fishsion Backend + Supabase PostgreSQL (e2e)', () => {
     } finally {
       if (prevMirageUrl !== undefined) process.env.MIRAGE_BASE_URL = prevMirageUrl;
       if (prevMirageKey !== undefined) process.env.MIRAGE_API_KEY = prevMirageKey;
+      if (prevDirectUrl !== undefined) process.env.DIRECT_AI_BASE_URL = prevDirectUrl;
+      if (prevDirectKey !== undefined) process.env.DIRECT_AI_API_KEY = prevDirectKey;
     }
   });
 });
