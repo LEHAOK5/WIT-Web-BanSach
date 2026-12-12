@@ -1,11 +1,13 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsIn,
   IsNotEmpty,
+  IsOptional,
   IsString,
   MaxLength,
   ValidateNested,
@@ -40,4 +42,13 @@ export class ChatRequestDto {
   @ValidateNested({ each: true })
   @Type(() => ChatMessageDto)
   messages: ChatMessageDto[];
+
+  @ApiPropertyOptional({
+    example: true,
+    description: 'Bật hoặc tắt lớp bảo vệ WIT_GATE Proxy (mặc định true)',
+    default: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  protectionEnabled?: boolean;
 }

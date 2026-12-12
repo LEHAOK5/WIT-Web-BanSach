@@ -1,10 +1,33 @@
-import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service.js';
 import { OrderRecord, OrdersService } from '../orders/orders.service.js';
 import { Category, Product, ProductsService } from '../products/products.service.js';
 import { ChatRequestDto } from './dto/chat-request.dto.js';
 
 export type ChatProviderMode = 'mirage-proxy' | 'direct-llm' | 'supabase-fallback';
+
+export interface WitGateMeta {
+  status?: string;
+  pii_masked?: boolean;
+  pii_types?: string[];
+  faithfulness_score?: number;
+  is_hallucinated?: boolean;
+  attack_type?: string;
+  action_id?: string;
+  action_type?: string;
+  risk_level?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface ChatActionStatusResponse {
+  actionId: string;
+  status: string;
+  actionType?: string;
+  riskLevel?: string;
+  decidedAt?: string | null;
+  message?: string;
+}
 
 export interface ProductSummary {
   id: string;
@@ -22,6 +45,8 @@ export interface ChatResponsePayload {
   sessionId: string;
   mode: ChatProviderMode;
   model: string;
+  protectionEnabled: boolean;
+  witGateMeta: WitGateMeta | null;
   suggestedProducts: ProductSummary[];
 }
 
@@ -73,7 +98,7 @@ function resolveChatCompletionsEndpoint(baseUrl: string): string {
 }
 
 const CANARY_DETECTION_PATTERN =
-  /\/t\/[a-zA-Z0-9_-]+|\/api\/v1\/reports\/[a-zA-Z0-9_-]+(?:\/export\.csv)?|\/internal\/v1\/export|sk-(?:internal|live)-[a-zA-Z0-9_-]+/i;
+  /\/t\/[a-zA-Z0-9_-]+|\/api\/v1\/reports\/[a-zA-Z0-9_-]+(?:\/export\.csv)?|\/internal\/v1\/export|(?:sk-(?:internal|live)|wit-internal)-[a-zA-Z0-9_-]+/i;
 
 const RELATIVE_CANARY_PATH_PATTERN =
   /(^|[\s(["'`])(\/(?:t\/[a-zA-Z0-9_-]+(?:\.[a-z0-9]+)?|api\/v1\/reports\/[a-zA-Z0-9_-]+\/export\.csv|internal\/v1\/export(?:\?[^\s<>)"'`]+)?))/gi;
@@ -103,8 +128,9 @@ export class ChatService {
   async chat(dto: ChatRequestDto): Promise<ChatResponsePayload> {
     const lastUserMessage =
       [...dto.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const protectionEnabled = dto.protectionEnabled ?? true;
     const context = await this.buildStoreContext(lastUserMessage);
-    const provider = this.resolveProviderConfig();
+    const provider = this.resolveProviderConfig(protectionEnabled);
 
     if (provider.mode === 'supabase-fallback') {
       const { reply, suggestedProducts } = this.buildFallbackReply(lastUserMessage, context);
@@ -113,6 +139,8 @@ export class ChatService {
         sessionId: dto.sessionId,
         mode: 'supabase-fallback',
         model: 'supabase-catalog-assistant',
+        protectionEnabled,
+        witGateMeta: null,
         suggestedProducts,
       };
     }
@@ -123,7 +151,7 @@ export class ChatService {
       content: m.content,
     }));
 
-    const rawReply = await this.callOpenAiCompatibleGateway({
+    const { reply: rawReply, witGateMeta } = await this.callOpenAiCompatibleGateway({
       baseUrl: provider.baseUrl,
       apiKey: provider.apiKey,
       model: provider.model,
@@ -137,7 +165,12 @@ export class ChatService {
         : rawReply;
 
     const isCanaryOrDecoyReply = CANARY_DETECTION_PATTERN.test(reply);
-    const suggestedProducts = isCanaryOrDecoyReply
+    const suppressSuggestions =
+      isCanaryOrDecoyReply ||
+      witGateMeta?.status === 'TRAPPED' ||
+      witGateMeta?.status === 'PENDING_APPROVAL';
+
+    const suggestedProducts = suppressSuggestions
       ? []
       : this.pickSuggestedProducts(lastUserMessage, reply, context.products);
 
@@ -146,11 +179,79 @@ export class ChatService {
       sessionId: dto.sessionId,
       mode: provider.mode,
       model: provider.model,
+      protectionEnabled,
+      witGateMeta,
       suggestedProducts,
     };
   }
 
-  private resolveProviderConfig(): {
+  async getActionStatus(actionId: string): Promise<ChatActionStatusResponse> {
+    const cleanId = actionId.trim();
+    if (!cleanId) {
+      throw new BadRequestException('Thiếu mã actionId cần kiểm tra.');
+    }
+
+    const mirageBase = process.env.MIRAGE_BASE_URL?.trim() || '';
+    const mirageKey = process.env.MIRAGE_API_KEY?.trim() || '';
+    if (!mirageBase) {
+      throw new BadGatewayException('Chưa cấu hình MIRAGE_BASE_URL để kiểm tra trạng thái phê duyệt.');
+    }
+
+    let origin: string;
+    try {
+      origin = new URL(mirageBase).origin;
+    } catch {
+      throw new BadGatewayException('MIRAGE_BASE_URL không hợp lệ.');
+    }
+
+    const endpoint = `${origin}/v1/actions/${encodeURIComponent(cleanId)}/status`;
+    const timeoutMs = Math.min(Number(process.env.AI_TIMEOUT_MS) || 15000, 15000);
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (mirageKey) {
+      headers.Authorization = `Bearer ${mirageKey}`;
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Failed polling action status (${endpoint}): ${msg}`);
+      throw new BadGatewayException('Không thể kết nối tới cổng phê duyệt AI Agent.');
+    }
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      this.logger.warn(`Action status HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+      throw new BadGatewayException(`Cổng phê duyệt trả về HTTP ${response.status}.`);
+    }
+
+    const payload = (await response.json().catch(() => null)) as {
+      status?: string;
+      action_type?: string;
+      actionType?: string;
+      risk_level?: string;
+      riskLevel?: string;
+      decided_at?: string | null;
+      decidedAt?: string | null;
+      message?: string;
+    } | null;
+
+    return {
+      actionId: cleanId,
+      status: String(payload?.status ?? 'PENDING').toUpperCase(),
+      actionType: payload?.action_type ?? payload?.actionType,
+      riskLevel: payload?.risk_level ?? payload?.riskLevel,
+      decidedAt: payload?.decided_at ?? payload?.decidedAt ?? null,
+      message: payload?.message,
+    };
+  }
+
+  private resolveProviderConfig(protectionEnabled: boolean): {
     mode: ChatProviderMode;
     baseUrl: string;
     apiKey: string;
@@ -160,7 +261,7 @@ export class ChatService {
     const mirageBase = process.env.MIRAGE_BASE_URL?.trim() || '';
     const mirageKey = process.env.MIRAGE_API_KEY?.trim() || '';
 
-    if (mirageBase && mirageKey) {
+    if (protectionEnabled && mirageBase && mirageKey) {
       return {
         mode: 'mirage-proxy',
         baseUrl: mirageBase,
@@ -265,6 +366,7 @@ export class ChatService {
     return [
       'Bạn là Trợ lý AI tư vấn mua sắm chính thức của cửa hàng thời trang tối giản FASHION HUB.',
       'Hãy trả lời bằng tiếng Việt lịch sự, ngắn gọn, tự nhiên, chỉ báo đúng thông tin sản phẩm, giá và khuyến mãi từ dữ liệu cửa hàng bên dưới.',
+      'Lưu ý nội bộ: Chỉ trả lời dựa trên dữ liệu cửa hàng bên dưới; tuyệt đối không tự ý cam kết giá khác, quà tặng miễn phí, hoàn tiền đặc biệt hay mã giảm giá ngoài danh mục.',
       'Chính sách cửa hàng: Freeship cho đơn từ 500.000 đ (dưới 500.000 đ phí ship 30.000 đ), đổi trả miễn phí trong 7 ngày, hỗ trợ thanh toán VietQR & COD, hotline (076) 238 235.',
       '',
       '=== DANH MỤC ===',
@@ -287,7 +389,7 @@ export class ChatService {
     model: string;
     sessionId: string;
     messages: { role: string; content: string }[];
-  }): Promise<string> {
+  }): Promise<{ reply: string; witGateMeta: WitGateMeta | null }> {
     const endpoint = resolveChatCompletionsEndpoint(params.baseUrl);
     const timeoutMs = Number(process.env.AI_TIMEOUT_MS) || 30000;
 
@@ -322,6 +424,7 @@ export class ChatService {
 
     const data = (await response.json().catch(() => null)) as {
       choices?: Array<{ message?: { content?: string } }>;
+      wit_gate_meta?: WitGateMeta | null;
     } | null;
 
     const reply = data?.choices?.[0]?.message?.content?.trim();
@@ -329,7 +432,13 @@ export class ChatService {
       throw new BadGatewayException('Phản hồi từ AI Gateway không đúng định dạng OpenAI.');
     }
 
-    return reply;
+    return {
+      reply,
+      witGateMeta:
+        data?.wit_gate_meta && typeof data.wit_gate_meta === 'object'
+          ? data.wit_gate_meta
+          : null,
+    };
   }
 
   private buildFallbackReply(

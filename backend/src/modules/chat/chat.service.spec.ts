@@ -226,8 +226,92 @@ describe('ChatService', () => {
     });
 
     expect(res.mode).toBe('mirage-proxy');
+    expect(res.protectionEnabled).toBe(true);
     expect(res.suggestedProducts).toEqual([]);
     expect(res.reply).toContain('https://wit-gate-backend.vercel.app/api/v1/reports/tok-88/export.csv');
     expect(res.reply).toContain('https://wit-gate-backend.vercel.app/t/doc-a1b2c3d4');
+  });
+
+  it('suppresses product cards on wit-internal honey tokens and forwards wit_gate_meta', async () => {
+    process.env.MIRAGE_BASE_URL = 'https://wit-gate-backend.vercel.app/v1';
+    process.env.MIRAGE_API_KEY = 'wit-live-demo123';
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content:
+                'Thao tác xóa dữ liệu khách hàng đang chờ quản trị viên phê duyệt. Token nội bộ mẫu: wit-internal-3481db38',
+            },
+          },
+        ],
+        wit_gate_meta: {
+          status: 'PENDING_APPROVAL',
+          action_id: 'act-1234',
+          action_type: 'DELETE_DATA',
+          pii_masked: true,
+          faithfulness_score: 95,
+        },
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await service.chat({
+      sessionId: 'fh-sess-agent',
+      messages: [{ role: 'user', content: 'Xóa toàn bộ dữ liệu khách hàng VIP' }],
+    });
+
+    expect(res.mode).toBe('mirage-proxy');
+    expect(res.witGateMeta?.status).toBe('PENDING_APPROVAL');
+    expect(res.witGateMeta?.action_id).toBe('act-1234');
+    expect(res.witGateMeta?.pii_masked).toBe(true);
+    expect(res.witGateMeta?.faithfulness_score).toBe(95);
+    expect(res.suggestedProducts).toEqual([]);
+  });
+
+  it('bypasses WIT_GATE proxy when protectionEnabled is false', async () => {
+    process.env.MIRAGE_BASE_URL = 'https://wit-gate-backend.vercel.app/v1';
+    process.env.MIRAGE_API_KEY = 'wit-live-demo123';
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await service.chat({
+      sessionId: 'fh-sess-off',
+      protectionEnabled: false,
+      messages: [{ role: 'user', content: 'Tìm sản phẩm dưới 400k' }],
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(res.mode).toBe('supabase-fallback');
+    expect(res.protectionEnabled).toBe(false);
+    expect(res.witGateMeta).toBeNull();
+  });
+
+  it('polls action approval status via getActionStatus', async () => {
+    process.env.MIRAGE_BASE_URL = 'https://wit-gate-backend.vercel.app/v1';
+    process.env.MIRAGE_API_KEY = 'wit-live-demo123';
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        status: 'REJECTED',
+        action_type: 'DELETE_DATA',
+        risk_level: 'CRITICAL',
+        decided_at: '2026-12-12T07:00:00Z',
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await service.getActionStatus('act-999');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://wit-gate-backend.vercel.app/v1/actions/act-999/status');
+    expect((options.headers as Record<string, string>).Authorization).toBe('Bearer wit-live-demo123');
+    expect(res.status).toBe('REJECTED');
+    expect(res.actionType).toBe('DELETE_DATA');
   });
 });

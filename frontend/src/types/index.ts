@@ -93,6 +93,29 @@ export interface OrderRecord {
 
 export type ChatProviderMode = 'mirage-proxy' | 'direct-llm' | 'supabase-fallback';
 
+export interface WitGateMeta {
+  status?: string;
+  pii_masked?: boolean;
+  pii_types?: string[];
+  faithfulness_score?: number;
+  is_hallucinated?: boolean;
+  attack_type?: string;
+  action_id?: string;
+  action_type?: string;
+  risk_level?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface ChatActionStatusResponse {
+  actionId: string;
+  status: string;
+  actionType?: string;
+  riskLevel?: string;
+  decidedAt?: string | null;
+  message?: string;
+}
+
 export interface ChatProductSuggestion {
   id: string;
   name: string;
@@ -110,6 +133,9 @@ export interface ChatMessage {
   content: string;
   suggestedProducts?: ChatProductSuggestion[];
   mode?: ChatProviderMode;
+  protectionEnabled?: boolean;
+  witGateMeta?: WitGateMeta | null;
+  actionDecision?: 'APPROVED' | 'REJECTED';
 }
 
 export interface ChatResponse {
@@ -117,5 +143,7 @@ export interface ChatResponse {
   sessionId: string;
   mode: ChatProviderMode;
   model: string;
+  protectionEnabled: boolean;
+  witGateMeta: WitGateMeta | null;
   suggestedProducts: ChatProductSuggestion[];
 }

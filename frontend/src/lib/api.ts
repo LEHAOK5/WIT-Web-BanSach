@@ -1,4 +1,12 @@
-import { Category, ChatMessage, ChatResponse, CreateOrderPayload, OrderRecord, Product } from '@/types';
+import {
+  Category,
+  ChatActionStatusResponse,
+  ChatMessage,
+  ChatResponse,
+  CreateOrderPayload,
+  OrderRecord,
+  Product,
+} from '@/types';
 
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api').replace(/\/$/, '');
 
@@ -81,11 +89,19 @@ export async function fetchOrderByCodeApi(orderCode: string): Promise<OrderRecor
 export async function sendChatMessageApi(
   sessionId: string,
   messages: Pick<ChatMessage, 'role' | 'content'>[],
+  protectionEnabled = true,
 ): Promise<ChatResponse> {
   const res = await fetch(`${API_BASE_URL}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sessionId, messages }),
+    body: JSON.stringify({ sessionId, messages, protectionEnabled }),
   });
   return parseJsonOrThrow<ChatResponse>(res);
+}
+
+export async function fetchChatActionStatusApi(actionId: string): Promise<ChatActionStatusResponse> {
+  const res = await fetch(`${API_BASE_URL}/chat/actions/${encodeURIComponent(actionId.trim())}/status`, {
+    cache: 'no-store',
+  });
+  return parseJsonOrThrow<ChatActionStatusResponse>(res);
 }

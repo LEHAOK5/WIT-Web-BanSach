@@ -1,4 +1,4 @@
-import { Body, Controller, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ChatService } from './chat.service.js';
 import { ChatRequestDto } from './dto/chat-request.dto.js';
@@ -10,11 +10,20 @@ export class ChatController {
 
   @Post()
   @ApiOperation({
-    summary: 'Gửi tin nhắn tới Chatbot (tự động định tuyến qua MirageAI Proxy, Direct LLM hoặc Supabase Fallback)',
+    summary: 'Gửi tin nhắn tới Chatbot (tự động định tuyến qua WIT_GATE Proxy, Direct LLM hoặc Supabase Fallback)',
   })
   @ApiResponse({ status: 201, description: 'Phản hồi từ trợ lý AI thành công' })
   @ApiResponse({ status: 400, description: 'Payload tin nhắn không hợp lệ' })
   sendMessage(@Body() body: ChatRequestDto) {
     return this.chatService.chat(body);
+  }
+
+  @Get('actions/:actionId/status')
+  @ApiOperation({
+    summary: 'Kiểm tra trạng thái phê duyệt thao tác AI Agent (Human-in-the-Loop Polling)',
+  })
+  @ApiResponse({ status: 200, description: 'Trạng thái hành động (PENDING, APPROVED, REJECTED)' })
+  getActionStatus(@Param('actionId') actionId: string) {
+    return this.chatService.getActionStatus(actionId);
   }
 }
