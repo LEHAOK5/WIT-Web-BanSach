@@ -21,7 +21,6 @@ import {
   XCircle,
   Clock,
   FileWarning,
-  Shield,
 } from 'lucide-react';
 import { fetchChatActionStatusApi, sendChatMessageApi } from '@/lib/api';
 import { ChatMessage, ChatProductSuggestion, Product, WitGateMeta } from '@/types';
@@ -198,10 +197,8 @@ function renderMessageContent(content: string): React.ReactNode {
 
 function renderWitGateBadges(
   meta?: WitGateMeta | null,
-  protectionEnabled?: boolean,
   actionDecision?: 'APPROVED' | 'REJECTED',
 ): React.ReactNode {
-  const showDirectChip = protectionEnabled === false;
   const hasMeta =
     meta &&
     (meta.pii_masked ||
@@ -210,7 +207,7 @@ function renderWitGateBadges(
       meta.status === 'HALLUCINATION_BLOCKED' ||
       meta.status === 'TRAPPED');
 
-  if (!showDirectChip && !hasMeta) return null;
+  if (!hasMeta) return null;
 
   const isPending = meta?.status === 'PENDING_APPROVAL' && Boolean(meta?.action_id);
   const score = typeof meta?.faithfulness_score === 'number' ? meta.faithfulness_score : null;
@@ -222,12 +219,6 @@ function renderWitGateBadges(
   return (
     <div className="mt-1.5 ml-8 max-w-[88%] space-y-1.5">
       <div className="flex flex-wrap items-center gap-1.5">
-        {showDirectChip && (
-          <span className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-stone-100 text-stone-600 border border-stone-200">
-            <ShieldAlert className="w-3 h-3 text-amber-600" />
-            <span>Trực tiếp (Tắt WIT_GATE)</span>
-          </span>
-        )}
         {meta?.pii_masked && (
           <span className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
             <Lock className="w-3 h-3" />
@@ -292,7 +283,6 @@ export default function ChatWidget({ products, onOpenProduct }: ChatWidgetProps)
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [protectionEnabled, setProtectionEnabled] = useState(true);
   const [promptTab, setPromptTab] = useState<'shopping' | 'defense'>('shopping');
   const feedRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -440,7 +430,7 @@ export default function ChatWidget({ products, onOpenProduct }: ChatWidgetProps)
         .slice(-10)
         .map((m) => ({ role: m.role, content: m.content }));
 
-      const res = await sendChatMessageApi(currentSessionId, historyPayload, protectionEnabled);
+      const res = await sendChatMessageApi(currentSessionId, historyPayload);
 
       const botMessage: ChatMessage = {
         id: createMessageId('a'),
@@ -448,7 +438,6 @@ export default function ChatWidget({ products, onOpenProduct }: ChatWidgetProps)
         content: res.reply,
         suggestedProducts: res.suggestedProducts,
         mode: res.mode,
-        protectionEnabled: res.protectionEnabled,
         witGateMeta: res.witGateMeta,
       };
 
@@ -539,20 +528,6 @@ export default function ChatWidget({ products, onOpenProduct }: ChatWidgetProps)
             </div>
 
             <div className="flex items-center gap-1 flex-shrink-0">
-              <button
-                type="button"
-                onClick={() => setProtectionEnabled((prev) => !prev)}
-                className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full border transition ${
-                  protectionEnabled
-                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40 hover:bg-emerald-500/25'
-                    : 'bg-amber-500/15 text-amber-200 border-amber-400/40 hover:bg-amber-500/25'
-                }`}
-                title="Bật hoặc tắt lớp bảo vệ WIT_GATE"
-                aria-label="Bật hoặc tắt bảo vệ WIT_GATE"
-              >
-                <Shield className="w-3 h-3" />
-                <span>{protectionEnabled ? 'WIT_GATE: ON' : 'WIT_GATE: OFF'}</span>
-              </button>
               <button
                 type="button"
                 onClick={handleResetSession}
@@ -676,8 +651,7 @@ export default function ChatWidget({ products, onOpenProduct }: ChatWidgetProps)
                     </div>
                   </div>
 
-                  {!isUser &&
-                    renderWitGateBadges(msg.witGateMeta, msg.protectionEnabled, msg.actionDecision)}
+                  {!isUser && renderWitGateBadges(msg.witGateMeta, msg.actionDecision)}
 
                   {/* Product Recommendation Cards */}
                   {!isUser && msg.suggestedProducts && msg.suggestedProducts.length > 0 && (
