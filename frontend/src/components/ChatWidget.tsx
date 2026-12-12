@@ -431,6 +431,7 @@ export default function ChatWidget({ products, onOpenProduct }: ChatWidgetProps)
         .map((m) => ({ role: m.role, content: m.content }));
 
       const res = await sendChatMessageApi(currentSessionId, historyPayload);
+      if (!res) return;
 
       const botMessage: ChatMessage = {
         id: createMessageId('a'),

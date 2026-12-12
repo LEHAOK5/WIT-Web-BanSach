@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ChatService } from './chat.service.js';
 import { ChatRequestDto } from './dto/chat-request.dto.js';
@@ -14,8 +14,12 @@ export class ChatController {
   })
   @ApiResponse({ status: 201, description: 'Phản hồi từ trợ lý AI thành công' })
   @ApiResponse({ status: 400, description: 'Payload tin nhắn không hợp lệ' })
-  sendMessage(@Body() body: ChatRequestDto) {
-    return this.chatService.chat(body);
+  @ApiResponse({ status: 403, description: 'Thiết bị bị khóa bởi WIT_GATE (DEVICE_BANNED)' })
+  sendMessage(
+    @Body() body: ChatRequestDto,
+    @Headers('x-device-id') deviceId?: string,
+  ) {
+    return this.chatService.chat(body, deviceId);
   }
 
   @Get('actions/:actionId/status')

@@ -90,12 +90,26 @@ export async function sendChatMessageApi(
   sessionId: string,
   messages: Pick<ChatMessage, 'role' | 'content'>[],
   protectionEnabled = true,
-): Promise<ChatResponse> {
+): Promise<ChatResponse | null> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (typeof window !== 'undefined' && window.WIT_GATE_DEVICE_ID) {
+    headers['X-Device-Id'] = window.WIT_GATE_DEVICE_ID;
+  }
+
   const res = await fetch(`${API_BASE_URL}/chat`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({ sessionId, messages, protectionEnabled }),
   });
+
+  if (res.status === 403) {
+    const err = await res.json().catch(() => null);
+    if (err?.error === 'DEVICE_BANNED' && typeof window !== 'undefined' && window.WITGateLockout) {
+      window.WITGateLockout(err);
+      return null;
+    }
+  }
+
   return parseJsonOrThrow<ChatResponse>(res);
 }
 

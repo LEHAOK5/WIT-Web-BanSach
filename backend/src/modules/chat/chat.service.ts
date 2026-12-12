@@ -1,4 +1,10 @@
-import { BadGatewayException, BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadGatewayException,
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service.js';
 import { OrderRecord, OrdersService } from '../orders/orders.service.js';
 import { Category, Product, ProductsService } from '../products/products.service.js';
@@ -135,7 +141,7 @@ export class ChatService {
     private readonly ordersService: OrdersService,
   ) {}
 
-  async chat(dto: ChatRequestDto): Promise<ChatResponsePayload> {
+  async chat(dto: ChatRequestDto, deviceId?: string): Promise<ChatResponsePayload> {
     const lastUserMessage =
       [...dto.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
     const protectionEnabled = dto.protectionEnabled ?? true;
@@ -168,6 +174,7 @@ export class ChatService {
         apiKey: provider.apiKey,
         model: provider.model,
         sessionId: dto.sessionId,
+        deviceId,
         messages: [{ role: 'system', content: systemPrompt }, ...recentMessages],
       });
     } catch (error) {
@@ -559,22 +566,27 @@ export class ChatService {
     apiKey: string;
     model: string;
     sessionId: string;
+    deviceId?: string;
     messages: { role: string; content: string }[];
   }): Promise<{ reply: string; witGateMeta: WitGateMeta | null }> {
     const endpoint = resolveChatCompletionsEndpoint(params.baseUrl);
     const timeoutMs = Number(process.env.AI_TIMEOUT_MS) || 30000;
     const maxAttempts = 2;
+    const requestHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.apiKey}`,
+      'X-Session-Id': params.sessionId,
+    };
+    if (params.deviceId?.trim()) {
+      requestHeaders['X-Device-Id'] = params.deviceId.trim();
+    }
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       let response: Response;
       try {
         response = await fetch(endpoint, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${params.apiKey}`,
-            'X-Session-Id': params.sessionId,
-          },
+          headers: requestHeaders,
           body: JSON.stringify({
             model: params.model,
             user: params.sessionId,
@@ -596,6 +608,23 @@ export class ChatService {
 
       if (!response.ok) {
         const errorText = await response.text().catch(() => '');
+
+        if (response.status === 403) {
+          let parsedErr: Record<string, unknown> | null = null;
+          try {
+            parsedErr = JSON.parse(errorText) as Record<string, unknown>;
+          } catch {
+            parsedErr = null;
+          }
+          const detail =
+            parsedErr?.detail && typeof parsedErr.detail === 'object'
+              ? (parsedErr.detail as Record<string, unknown>)
+              : parsedErr;
+          if (detail?.error === 'DEVICE_BANNED') {
+            throw new ForbiddenException(detail);
+          }
+        }
+
         const isTransientStatus = [429, 502, 503, 504].includes(response.status);
         this.logger.warn(
           `AI Gateway HTTP ${response.status} (attempt ${attempt + 1}/${maxAttempts}): ${errorText.slice(0, 300)}`,

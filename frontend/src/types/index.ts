@@ -147,3 +147,20 @@ export interface ChatResponse {
   witGateMeta: WitGateMeta | null;
   suggestedProducts: ChatProductSuggestion[];
 }
+
+export interface WitGateBanInfo {
+  error?: string;
+  message?: string;
+  reason?: string;
+  device_id?: string;
+  deviceId?: string;
+  ip?: string;
+  [key: string]: unknown;
+}
+
+declare global {
+  interface Window {
+    WIT_GATE_DEVICE_ID?: string;
+    WITGateLockout?: (info?: WitGateBanInfo) => void;
+  }
+}

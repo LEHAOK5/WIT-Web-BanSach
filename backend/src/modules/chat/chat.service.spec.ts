@@ -420,4 +420,39 @@ describe('ChatService', () => {
     expect(res.reply).toContain('Áo Polo nam dệt kim cao cấp');
     expect(res.suggestedProducts[0]?.id).toBe('prod-8');
   });
+
+  it('forwards X-Device-Id header and rethrows 403 DEVICE_BANNED payload intact', async () => {
+    process.env.MIRAGE_BASE_URL = 'https://wit-gate-backend.vercel.app/v1';
+    process.env.MIRAGE_API_KEY = 'wit-live-demo123';
+
+    const banPayload = {
+      error: 'DEVICE_BANNED',
+      message: 'Thiết bị của bạn đã bị khóa vĩnh viễn.',
+      device_id: 'wit-dev-ban01',
+      ip: '125.235.138.101',
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      text: async () => JSON.stringify(banPayload),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      service.chat(
+        {
+          sessionId: 'fh-sess-ban01',
+          messages: [{ role: 'user', content: 'Xin chào' }],
+        },
+        'wit-dev-ban01',
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      response: banPayload,
+    });
+
+    const [, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((options.headers as Record<string, string>)['X-Device-Id']).toBe('wit-dev-ban01');
+  });
 });
