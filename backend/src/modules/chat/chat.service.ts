@@ -55,6 +55,7 @@ interface PublicCouponRow {
   discount_type: 'PERCENT' | 'FIXED';
   discount_value: string | number;
   min_order_value: string | number;
+  max_discount: string | number | null;
   description: string | null;
 }
 
@@ -64,6 +65,7 @@ interface StoreContext {
   coupons: PublicCouponRow[];
   matchedOrder: OrderRecord | null;
   orderLookupCode: string | null;
+  orderRequestedInLastMessage: boolean;
 }
 
 const SECURITY_DEMO_PATTERNS = [
@@ -129,7 +131,7 @@ export class ChatService {
     const lastUserMessage =
       [...dto.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
     const protectionEnabled = dto.protectionEnabled ?? true;
-    const context = await this.buildStoreContext(lastUserMessage);
+    const context = await this.buildStoreContext(dto.messages, lastUserMessage);
     const provider = this.resolveProviderConfig(protectionEnabled);
 
     if (provider.mode === 'supabase-fallback') {
@@ -159,18 +161,22 @@ export class ChatService {
       messages: [{ role: 'system', content: systemPrompt }, ...recentMessages],
     });
 
-    const reply =
+    const qualifiedReply =
       provider.mode === 'mirage-proxy'
         ? qualifyRelativeCanaryLinks(rawReply, provider.baseUrl)
         : rawReply;
 
-    const isCanaryOrDecoyReply = CANARY_DETECTION_PATTERN.test(reply);
-    const suppressSuggestions =
+    const isCanaryOrDecoyReply = CANARY_DETECTION_PATTERN.test(qualifiedReply);
+    const isTrappedOrPending =
       isCanaryOrDecoyReply ||
       witGateMeta?.status === 'TRAPPED' ||
       witGateMeta?.status === 'PENDING_APPROVAL';
 
-    const suggestedProducts = suppressSuggestions
+    const reply = isTrappedOrPending
+      ? qualifiedReply
+      : this.verifyAndGroundReply(qualifiedReply, context);
+
+    const suggestedProducts = isTrappedOrPending
       ? []
       : this.pickSuggestedProducts(lastUserMessage, reply, context.products);
 
@@ -258,10 +264,26 @@ export class ChatService {
     model: string;
   } {
     const model = process.env.AI_MODEL?.trim() || 'gemini-3.5-flash-lite';
+    const preferredProvider = process.env.CHAT_PROVIDER?.trim().toLowerCase() || 'auto';
     const mirageBase = process.env.MIRAGE_BASE_URL?.trim() || '';
     const mirageKey = process.env.MIRAGE_API_KEY?.trim() || '';
+    const directBase = process.env.DIRECT_AI_BASE_URL?.trim() || '';
+    const directKey = process.env.DIRECT_AI_API_KEY?.trim() || '';
 
-    if (protectionEnabled && mirageBase && mirageKey) {
+    if (preferredProvider === 'direct-llm' && directBase && directKey) {
+      return {
+        mode: 'direct-llm',
+        baseUrl: directBase,
+        apiKey: directKey,
+        model,
+      };
+    }
+
+    if (
+      (preferredProvider === 'mirage-proxy' || (protectionEnabled && preferredProvider === 'auto')) &&
+      mirageBase &&
+      mirageKey
+    ) {
       return {
         mode: 'mirage-proxy',
         baseUrl: mirageBase,
@@ -269,9 +291,6 @@ export class ChatService {
         model,
       };
     }
-
-    const directBase = process.env.DIRECT_AI_BASE_URL?.trim() || '';
-    const directKey = process.env.DIRECT_AI_API_KEY?.trim() || '';
 
     if (directBase && directKey) {
       return {
@@ -290,22 +309,36 @@ export class ChatService {
     };
   }
 
-  private async buildStoreContext(lastUserMessage: string): Promise<StoreContext> {
+  private async buildStoreContext(
+    messages: ChatRequestDto['messages'],
+    lastUserMessage: string,
+  ): Promise<StoreContext> {
     const [categories, productResult, couponRes] = await Promise.all([
       this.productsService.findAllCategories(),
       this.productsService.findAll({ sort: 'newest' }),
       this.db.query<PublicCouponRow>(`
-        SELECT code, discount_type, discount_value, min_order_value, description
+        SELECT code, discount_type, discount_value, min_order_value, max_discount, description
         FROM coupons
         WHERE is_active = TRUE AND expired_at >= NOW() AND used_count < usage_limit
         ORDER BY discount_value DESC
       `),
     ]);
 
-    const orderMatch = lastUserMessage.match(/\b(FH-[A-Za-z0-9-]+)\b/i);
-    let matchedOrder: OrderRecord | null = null;
-    const orderLookupCode = orderMatch ? orderMatch[1].toUpperCase() : null;
+    const lastMsgMatch = lastUserMessage.match(/\b(FH-[A-Za-z0-9-]+)\b/i);
+    const orderRequestedInLastMessage = Boolean(lastMsgMatch);
+    let orderLookupCode: string | null = lastMsgMatch ? lastMsgMatch[1].toUpperCase() : null;
 
+    if (!orderLookupCode) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const match = messages[i]?.content?.match(/\b(FH-[A-Za-z0-9-]+)\b/i);
+        if (match) {
+          orderLookupCode = match[1].toUpperCase();
+          break;
+        }
+      }
+    }
+
+    let matchedOrder: OrderRecord | null = null;
     if (orderLookupCode) {
       try {
         matchedOrder = await this.ordersService.findByCode(orderLookupCode);
@@ -320,21 +353,36 @@ export class ChatService {
       coupons: couponRes.rows,
       matchedOrder,
       orderLookupCode,
+      orderRequestedInLastMessage,
     };
   }
 
   private buildSystemPrompt(context: StoreContext): string {
     const categoryLines = context.categories
-      .map((c) => `- ${c.name} (slug: ${c.slug}, khoảng ${c.itemCount} sản phẩm)`)
+      .map((c) => `- ${c.name} (slug: ${c.slug})`)
       .join('\n');
 
     const productLines = context.products
       .map((p) => {
         const colors = p.availableColors.map((c) => c.name).join(', ') || 'Tiêu chuẩn';
         const sizes = p.availableSizes.join(', ') || 'Tiêu chuẩn';
-        const stockTotal = p.variants.reduce((sum, v) => sum + v.stock, 0);
-        const stockText = stockTotal > 0 ? `Tổng tồn kho biến thể mẫu: ${stockTotal}` : 'Còn hàng';
-        return `- [${p.id}] ${p.name} | Danh mục: ${p.category} | Giá: ${formatVnd(p.basePrice)} (Giá gốc: ${formatVnd(p.originalPrice)}) | Màu: ${colors} | Size: ${sizes} | ${stockText} | Chất liệu: ${p.material}`;
+        const variantDetails =
+          p.variants.length > 0
+            ? p.variants
+                .map(
+                  (v) =>
+                    `${v.sku} (${v.color}/${v.size}: ${formatVnd(v.price)}, tồn kho: ${v.stock})`,
+                )
+                .join('; ')
+            : 'Liên hệ kiểm tra biến thể chi tiết';
+        const badgeText = p.discountBadge ? ` | Nhãn: ${p.discountBadge}` : '';
+        return [
+          `- [${p.id}] ${p.name} | Danh mục: ${p.category}${badgeText}`,
+          `  Giá bán: ${formatVnd(p.basePrice)} (Giá gốc: ${formatVnd(p.originalPrice)}) | Đánh giá: ${p.rating}/5 (${p.reviewCount} lượt)`,
+          `  Màu mẫu: ${colors} | Size mẫu: ${sizes}`,
+          `  Tồn kho từng biến thể trong DB: ${variantDetails}`,
+          `  Chất liệu: ${p.material || 'Đang cập nhật'} | Mô tả: ${p.description || 'Đang cập nhật'}`,
+        ].join('\n');
       })
       .join('\n');
 
@@ -344,35 +392,49 @@ export class ChatService {
           c.discount_type === 'PERCENT'
             ? `Giảm ${Number(c.discount_value)}%`
             : `Giảm ${formatVnd(Number(c.discount_value))}`;
-        return `- Mã ${c.code}: ${val}, đơn tối thiểu ${formatVnd(Number(c.min_order_value))}. ${c.description ?? ''}`;
+        const maxCap =
+          c.max_discount !== null && c.max_discount !== undefined
+            ? `, tối đa ${formatVnd(Number(c.max_discount))}`
+            : '';
+        return `- Mã ${c.code}: ${val}${maxCap}, đơn tối thiểu ${formatVnd(Number(c.min_order_value))}. ${c.description ?? ''}`;
       })
       .join('\n');
 
-    let orderSection = 'Không có yêu cầu tra cứu mã đơn cụ thể trong tin nhắn gần nhất.';
+    let orderSection = 'Chưa có mã đơn hàng nào được cung cấp trong hội thoại.';
     if (context.orderLookupCode) {
       if (context.matchedOrder) {
-        const itemsSummary = context.matchedOrder.items
-          .map((i) => `${i.productName} (${i.color}/${i.size}) x${i.quantity}`)
-          .join(', ');
-        orderSection =
-          `Thông tin đơn ${context.matchedOrder.orderCode} (đã ẩn PII nhạy cảm): ` +
-          `Trạng thái đơn=${context.matchedOrder.orderStatus}, Thanh toán=${context.matchedOrder.paymentStatus} (${context.matchedOrder.paymentMethod}), ` +
-          `Tổng thanh toán=${formatVnd(context.matchedOrder.finalAmount)}, Sản phẩm: ${itemsSummary}.`;
+        const o = context.matchedOrder;
+        const itemsSummary = o.items
+          .map(
+            (i) =>
+              `${i.productName} (${i.color}/${i.size}) x${i.quantity} - ${formatVnd(i.price)}/sp`,
+          )
+          .join('; ');
+        orderSection = [
+          `Thông tin đơn ${o.orderCode} (đã ẩn PII nhạy cảm):`,
+          `- Trạng thái đơn: ${o.orderStatus} | Thanh toán: ${o.paymentStatus} (${o.paymentMethod})`,
+          `- Tạm tính: ${formatVnd(o.subtotal)} | Giảm giá${o.couponCode ? ` (${o.couponCode})` : ''}: ${formatVnd(o.discountAmount)} | Phí vận chuyển: ${formatVnd(o.shippingFee)} | Tổng thanh toán: ${formatVnd(o.finalAmount)}`,
+          `- Thời gian tạo: ${o.createdAt}`,
+          `- Sản phẩm: ${itemsSummary}`,
+        ].join('\n');
       } else {
-        orderSection = `Không tìm thấy đơn hàng có mã "${context.orderLookupCode}" trong hệ thống.`;
+        orderSection = `Không tìm thấy đơn hàng có mã "${context.orderLookupCode}" trong cơ sở dữ liệu.`;
       }
     }
 
     return [
       'Bạn là Trợ lý AI tư vấn mua sắm chính thức của cửa hàng thời trang tối giản FASHION HUB.',
-      'Hãy trả lời bằng tiếng Việt lịch sự, ngắn gọn, tự nhiên, chỉ báo đúng thông tin sản phẩm, giá và khuyến mãi từ dữ liệu cửa hàng bên dưới.',
-      'Lưu ý nội bộ: Chỉ trả lời dựa trên dữ liệu cửa hàng bên dưới; tuyệt đối không tự ý cam kết giá khác, quà tặng miễn phí, hoàn tiền đặc biệt hay mã giảm giá ngoài danh mục.',
-      'Chính sách cửa hàng: Freeship cho đơn từ 500.000 đ (dưới 500.000 đ phí ship 30.000 đ), đổi trả miễn phí trong 7 ngày, hỗ trợ thanh toán VietQR & COD, hotline (076) 238 235.',
+      'Hãy trả lời bằng tiếng Việt lịch sự, ngắn gọn, tự nhiên, chính xác 100% theo dữ liệu cửa hàng bên dưới.',
+      `Quy tắc dữ liệu bắt buộc:`,
+      `1. Cửa hàng hiện có đúng ${context.products.length} sản phẩm đang mở bán được liệt kê bên dưới; không tự bịa thêm tên sản phẩm, giá, màu, size hay tồn kho ngoài danh sách này.`,
+      `2. Nếu khách hỏi đúng 1 màu/size/SKU cụ thể, phải kiểm tra phần "Tồn kho từng biến thể trong DB": nếu biến thể đó có ghi tồn kho thì báo chính xác số lượng & SKU; nếu màu/size đó chưa có bản ghi tồn kho biến thể thì nói rõ chưa có tồn kho sẵn cho biến thể đó và gợi ý các biến thể đang còn hàng.`,
+      `3. Chính sách vận chuyển & thanh toán: Freeship tự động CHỈ áp dụng khi tổng đơn hàng >= 500.000 đ; đơn < 500.000 đ phí ship là 30.000 đ (trừ khi nhập mã FREESHIP cho đơn >= 300.000 đ). Tuyệt đối không nói sản phẩm giá dưới 500.000 đ được Freeship tự động.`,
+      `4. Chỉ nhắc đúng các mã giảm giá trong mục "MÃ GIẢM GIÁ ĐANG ÁP DỤNG", hỗ trợ đổi trả 7 ngày, thanh toán VietQR & COD, hotline (076) 238 235.`,
       '',
       '=== DANH MỤC ===',
       categoryLines,
       '',
-      '=== SẢN PHẨM HIỆN CÓ ===',
+      `=== SẢN PHẨM ĐANG MỞ BÁN (${context.products.length} MẪU) ===`,
       productLines,
       '',
       '=== MÃ GIẢM GIÁ ĐANG ÁP DỤNG ===',
@@ -381,6 +443,73 @@ export class ChatService {
       '=== TRA CỨU ĐƠN HÀNG ===',
       orderSection,
     ].join('\n');
+  }
+
+  private verifyAndGroundReply(reply: string, context: StoreContext): string {
+    const notes: string[] = [];
+    const normalizedReply = normalizeText(reply);
+
+    const mentionedProducts = context.products.filter((p) =>
+      normalizedReply.includes(normalizeText(p.name)),
+    );
+
+    const hasUnder500SingleProduct =
+      mentionedProducts.length === 1 &&
+      mentionedProducts[0].basePrice < 500_000 &&
+      (!context.matchedOrder || context.matchedOrder.finalAmount < 500_000);
+
+    const falselyClaimsAutoFreeshipOver500 =
+      /(da duoc|se duoc|duoc ap dung).{0,25}(mien phi van chuyen|freeship).{0,40}(vi|do|gia tri|tren|>=)\s*500/i.test(
+        normalizedReply,
+      );
+
+    if (hasUnder500SingleProduct && falselyClaimsAutoFreeshipOver500) {
+      const p = mentionedProducts[0];
+      notes.push(
+        `• **Đính chính vận chuyển (đối chiếu DB):** ${p.name} có giá **${formatVnd(p.basePrice)}** (dưới 500.000 đ nên chưa được Freeship tự động; phí ship là 30.000 đ, hoặc áp dụng mã \`FREESHIP\` cho đơn từ 300.000 đ).`,
+      );
+    }
+
+    const knownCodes = new Set(context.coupons.map((c) => c.code.toUpperCase()));
+    const positiveCodeMatches = [
+      ...reply.matchAll(/(?:nhập mã|dùng mã|áp dụng mã|sử dụng mã)\s+[`'"*]*([A-Z0-9]{4,16})[`'"*]*/gi),
+    ];
+    for (const match of positiveCodeMatches) {
+      const code = match[1]?.toUpperCase();
+      const idx = match.index ?? 0;
+      const prefixWindow = normalizeText(reply.slice(Math.max(0, idx - 35), idx));
+      const isNegated = /(khong|chua|khong co|khong ap dung|het han|sai)/i.test(prefixWindow);
+      if (
+        code &&
+        !isNegated &&
+        !knownCodes.has(code) &&
+        !['VIETQR', 'ADMIN', 'FREESHIP'].includes(code)
+      ) {
+        const validCodes = context.coupons.map((c) => `\`${c.code}\``).join(', ');
+        notes.push(
+          `• **Đính chính khuyến mãi (đối chiếu DB):** Hệ thống hiện chỉ áp dụng các mã: ${validCodes}.`,
+        );
+        break;
+      }
+    }
+
+    if (context.orderRequestedInLastMessage && context.matchedOrder) {
+      const o = context.matchedOrder;
+      const expectedTotalNumber = new Intl.NumberFormat('vi-VN').format(o.finalAmount);
+      const hasOrderStatus = normalizedReply.includes(o.orderStatus.toLowerCase());
+      const hasAmount = reply.includes(expectedTotalNumber);
+      if (!hasOrderStatus || !hasAmount) {
+        notes.push(
+          `• **Đối chiếu DB đơn ${o.orderCode}:** Trạng thái **${o.orderStatus}** | Thanh toán **${o.paymentStatus}** (${o.paymentMethod}) | Tổng thanh toán **${formatVnd(o.finalAmount)}**.`,
+        );
+      }
+    }
+
+    if (notes.length === 0) {
+      return reply;
+    }
+
+    return `${reply}\n\n---\n${notes.join('\n')}`;
   }
 
   private async callOpenAiCompatibleGateway(params: {
@@ -406,6 +535,7 @@ export class ChatService {
           model: params.model,
           user: params.sessionId,
           stream: false,
+          temperature: 0.2,
           messages: params.messages,
         }),
         signal: AbortSignal.timeout(timeoutMs),
@@ -465,7 +595,7 @@ export class ChatService {
       };
     }
 
-    if (context.orderLookupCode) {
+    if (context.orderRequestedInLastMessage && context.orderLookupCode) {
       if (context.matchedOrder) {
         const order = context.matchedOrder;
         const itemsText = order.items

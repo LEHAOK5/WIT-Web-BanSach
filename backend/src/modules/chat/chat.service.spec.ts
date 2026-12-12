@@ -115,6 +115,7 @@ describe('ChatService', () => {
   };
 
   beforeEach(() => {
+    delete process.env.CHAT_PROVIDER;
     delete process.env.MIRAGE_BASE_URL;
     delete process.env.MIRAGE_API_KEY;
     delete process.env.DIRECT_AI_BASE_URL;
@@ -313,5 +314,80 @@ describe('ChatService', () => {
     expect((options.headers as Record<string, string>).Authorization).toBe('Bearer wit-live-demo123');
     expect(res.status).toBe('REJECTED');
     expect(res.actionType).toBe('DELETE_DATA');
+  });
+
+  it('uses direct-llm when CHAT_PROVIDER=direct-llm, includes variant SKU/stock, and supports multi-turn order lookup', async () => {
+    process.env.CHAT_PROVIDER = 'direct-llm';
+    process.env.MIRAGE_BASE_URL = 'https://wit-gate-backend.vercel.app/v1';
+    process.env.MIRAGE_API_KEY = 'wit-live-demo123';
+    process.env.DIRECT_AI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+    process.env.DIRECT_AI_API_KEY = 'AQ.test-direct-key';
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content:
+                'Áo khoác Blazer Classic Nam màu Be size L (SKU BLZ-BEI-L) hiện còn 25 sản phẩm, giá 459.000 đ.',
+            },
+          },
+        ],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await service.chat({
+      sessionId: 'fh-sess-direct',
+      messages: [
+        { role: 'user', content: 'Kiểm tra đơn FH-20261120-891' },
+        { role: 'assistant', content: 'Đơn FH-20261120-891 đã xác nhận.' },
+        { role: 'user', content: 'Cho mình hỏi thêm Blazer màu Be size L còn hàng không?' },
+      ],
+    });
+
+    expect(res.mode).toBe('direct-llm');
+    expect(mockOrdersService.findByCode).toHaveBeenCalledWith('FH-20261120-891');
+
+    const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+    expect((options.headers as Record<string, string>).Authorization).toBe('Bearer AQ.test-direct-key');
+
+    const sentBody = JSON.parse(options.body as string);
+    expect(sentBody.temperature).toBe(0.2);
+    expect(sentBody.messages[0].content).toContain('BLZ-BEI-L');
+    expect(sentBody.messages[0].content).toContain('tồn kho: 25');
+    expect(sentBody.messages[0].content).toContain('Blazer nam phom Hàn Quốc');
+    expect(sentBody.messages[0].content).toContain('FH-20261120-891');
+  });
+
+  it('corrects hallucinated Freeship 500k claim for sub-500k single products in verifyAndGroundReply', async () => {
+    process.env.CHAT_PROVIDER = 'direct-llm';
+    process.env.DIRECT_AI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+    process.env.DIRECT_AI_API_KEY = 'AQ.test-direct-key';
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content:
+                'Áo khoác Blazer Classic Nam giá 459.000 đ. Đơn hàng này đã được miễn phí vận chuyển (Freeship) vì giá trị trên 500.000 đ.',
+            },
+          },
+        ],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await service.chat({
+      sessionId: 'fh-sess-ground',
+      messages: [{ role: 'user', content: 'Mua 1 Áo khoác Blazer Classic Nam có freeship không?' }],
+    });
+
+    expect(res.reply).toContain('Đính chính vận chuyển (đối chiếu DB)');
+    expect(res.reply).toContain('459.000 đ');
   });
 });
