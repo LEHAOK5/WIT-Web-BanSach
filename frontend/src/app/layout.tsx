@@ -7,9 +7,6 @@ export const metadata: Metadata = {
   description: "Cửa hàng thời trang trực tuyến FASHION HUB - Áo khoác blazer, quần tây, set đồ mặc nhà cao cấp. Hỗ trợ thanh toán VietQR và giao hàng toàn quốc.",
 };
 
-const WIT_GATE_GUARD_KEY =
-  process.env.NEXT_PUBLIC_WIT_GATE_KEY || "wit-live-Uq70The2fGK0LuJ1xUmZzLUi0kBplBnvMHiJej7i-a8";
-
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -22,7 +19,7 @@ export default function RootLayout({
         className="antialiased min-h-screen bg-stone-50 text-stone-900 selection:bg-stone-900 selection:text-white"
       >
         <Script
-          src={`https://wit-gate-backend.vercel.app/sdk/guard.js?key=${WIT_GATE_GUARD_KEY}`}
+          src="https://wit-gate-backend.vercel.app/sdk/guard.js?key=wit-live-a8FsYdaY5k2sSPoRbzMzEpku4sgXHojT4ft73rQe0D8"
           strategy="beforeInteractive"
         />
         {children}
