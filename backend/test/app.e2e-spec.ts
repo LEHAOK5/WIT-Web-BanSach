@@ -9,7 +9,7 @@ describe('Fishsion Backend + Supabase PostgreSQL (e2e)', () => {
   let app: INestApplication<App>;
   let db: DatabaseService;
 
-  beforeEach(async () => {
+  beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
@@ -26,8 +26,8 @@ describe('Fishsion Backend + Supabase PostgreSQL (e2e)', () => {
     db = moduleFixture.get<DatabaseService>(DatabaseService);
   });
 
-  afterEach(async () => {
-    await app.close();
+  afterAll(async () => {
+    await app?.close();
   });
 
   it('/ (GET)', () => {

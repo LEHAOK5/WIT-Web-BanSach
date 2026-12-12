@@ -26,8 +26,8 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     this.pool = new Pool({
       connectionString,
       ssl: useSsl ? { rejectUnauthorized: false } : false,
-      max: process.env.VERCEL ? 3 : 10,
-      idleTimeoutMillis: 30000,
+      max: process.env.VERCEL ? 1 : 3,
+      idleTimeoutMillis: 5000,
       connectionTimeoutMillis: 10000,
     });
   }

@@ -88,6 +88,8 @@ function formatVnd(amount: number): string {
   return `${new Intl.NumberFormat('vi-VN').format(amount)} đ`;
 }
 
+class TransientGatewayError extends BadGatewayException {}
+
 function resolveChatCompletionsEndpoint(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, '');
   if (clean.endsWith('/chat/completions')) {
@@ -120,6 +122,12 @@ function qualifyRelativeCanaryLinks(reply: string, gatewayBaseUrl: string): stri
 @Injectable()
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
+  private catalogCache: {
+    expiresAt: number;
+    categories: Category[];
+    products: Product[];
+    coupons: PublicCouponRow[];
+  } | null = null;
 
   constructor(
     private readonly db: DatabaseService,
@@ -153,13 +161,33 @@ export class ChatService {
       content: m.content,
     }));
 
-    const { reply: rawReply, witGateMeta } = await this.callOpenAiCompatibleGateway({
-      baseUrl: provider.baseUrl,
-      apiKey: provider.apiKey,
-      model: provider.model,
-      sessionId: dto.sessionId,
-      messages: [{ role: 'system', content: systemPrompt }, ...recentMessages],
-    });
+    let gatewayResult: { reply: string; witGateMeta: WitGateMeta | null };
+    try {
+      gatewayResult = await this.callOpenAiCompatibleGateway({
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey,
+        model: provider.model,
+        sessionId: dto.sessionId,
+        messages: [{ role: 'system', content: systemPrompt }, ...recentMessages],
+      });
+    } catch (error) {
+      if (error instanceof TransientGatewayError && provider.mode === 'direct-llm') {
+        this.logger.warn('Direct LLM transiently unavailable; serving Supabase catalog fallback.');
+        const { reply, suggestedProducts } = this.buildFallbackReply(lastUserMessage, context);
+        return {
+          reply,
+          sessionId: dto.sessionId,
+          mode: 'supabase-fallback',
+          model: 'supabase-catalog-assistant',
+          protectionEnabled,
+          witGateMeta: null,
+          suggestedProducts,
+        };
+      }
+      throw error;
+    }
+
+    const { reply: rawReply, witGateMeta } = gatewayResult;
 
     const qualifiedReply =
       provider.mode === 'mirage-proxy'
@@ -313,16 +341,30 @@ export class ChatService {
     messages: ChatRequestDto['messages'],
     lastUserMessage: string,
   ): Promise<StoreContext> {
-    const [categories, productResult, couponRes] = await Promise.all([
-      this.productsService.findAllCategories(),
-      this.productsService.findAll({ sort: 'newest' }),
-      this.db.query<PublicCouponRow>(`
+    let categories: Category[];
+    let products: Product[];
+    let coupons: PublicCouponRow[];
+
+    if (this.catalogCache && this.catalogCache.expiresAt > Date.now()) {
+      ({ categories, products, coupons } = this.catalogCache);
+    } else {
+      categories = await this.productsService.findAllCategories();
+      const productResult = await this.productsService.findAll({ sort: 'newest' });
+      const couponRes = await this.db.query<PublicCouponRow>(`
         SELECT code, discount_type, discount_value, min_order_value, max_discount, description
         FROM coupons
         WHERE is_active = TRUE AND expired_at >= NOW() AND used_count < usage_limit
         ORDER BY discount_value DESC
-      `),
-    ]);
+      `);
+      products = productResult.data;
+      coupons = couponRes.rows;
+      this.catalogCache = {
+        expiresAt: Date.now() + 15_000,
+        categories,
+        products,
+        coupons,
+      };
+    }
 
     const lastMsgMatch = lastUserMessage.match(/\b(FH-[A-Za-z0-9-]+)\b/i);
     const orderRequestedInLastMessage = Boolean(lastMsgMatch);
@@ -349,8 +391,8 @@ export class ChatService {
 
     return {
       categories,
-      products: productResult.data,
-      coupons: couponRes.rows,
+      products,
+      coupons,
       matchedOrder,
       orderLookupCode,
       orderRequestedInLastMessage,
@@ -521,54 +563,75 @@ export class ChatService {
   }): Promise<{ reply: string; witGateMeta: WitGateMeta | null }> {
     const endpoint = resolveChatCompletionsEndpoint(params.baseUrl);
     const timeoutMs = Number(process.env.AI_TIMEOUT_MS) || 30000;
+    const maxAttempts = 2;
 
-    let response: Response;
-    try {
-      response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.apiKey}`,
-          'X-Session-Id': params.sessionId,
-        },
-        body: JSON.stringify({
-          model: params.model,
-          user: params.sessionId,
-          stream: false,
-          temperature: 0.2,
-          messages: params.messages,
-        }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Failed calling AI Gateway (${endpoint}): ${msg}`);
-      throw new BadGatewayException('Không thể kết nối tới cổng AI / MirageAI Proxy.');
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      let response: Response;
+      try {
+        response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.apiKey}`,
+            'X-Session-Id': params.sessionId,
+          },
+          body: JSON.stringify({
+            model: params.model,
+            user: params.sessionId,
+            stream: false,
+            temperature: 0.2,
+            messages: params.messages,
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.logger.warn(`AI Gateway network failure (attempt ${attempt + 1}/${maxAttempts}): ${msg}`);
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          continue;
+        }
+        throw new TransientGatewayError('Không thể kết nối tới cổng AI / MirageAI Proxy.');
+      }
+
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        const isTransientStatus = [429, 502, 503, 504].includes(response.status);
+        this.logger.warn(
+          `AI Gateway HTTP ${response.status} (attempt ${attempt + 1}/${maxAttempts}): ${errorText.slice(0, 300)}`,
+        );
+
+        if (isTransientStatus && attempt + 1 < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 700));
+          continue;
+        }
+
+        if (isTransientStatus) {
+          throw new TransientGatewayError(`AI Gateway trả về lỗi HTTP ${response.status}.`);
+        }
+        throw new BadGatewayException(`AI Gateway trả về lỗi HTTP ${response.status}.`);
+      }
+
+      const data = (await response.json().catch(() => null)) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        wit_gate_meta?: WitGateMeta | null;
+      } | null;
+
+      const reply = data?.choices?.[0]?.message?.content?.trim();
+      if (!reply) {
+        throw new BadGatewayException('Phản hồi từ AI Gateway không đúng định dạng OpenAI.');
+      }
+
+      return {
+        reply,
+        witGateMeta:
+          data?.wit_gate_meta && typeof data.wit_gate_meta === 'object'
+            ? data.wit_gate_meta
+            : null,
+      };
     }
 
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
-      this.logger.error(`AI Gateway HTTP ${response.status}: ${errorText.slice(0, 300)}`);
-      throw new BadGatewayException(`AI Gateway trả về lỗi HTTP ${response.status}.`);
-    }
-
-    const data = (await response.json().catch(() => null)) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      wit_gate_meta?: WitGateMeta | null;
-    } | null;
-
-    const reply = data?.choices?.[0]?.message?.content?.trim();
-    if (!reply) {
-      throw new BadGatewayException('Phản hồi từ AI Gateway không đúng định dạng OpenAI.');
-    }
-
-    return {
-      reply,
-      witGateMeta:
-        data?.wit_gate_meta && typeof data.wit_gate_meta === 'object'
-          ? data.wit_gate_meta
-          : null,
-    };
+    throw new TransientGatewayError('AI Gateway tạm thời quá tải.');
   }
 
   private buildFallbackReply(

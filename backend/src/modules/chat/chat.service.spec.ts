@@ -390,4 +390,34 @@ describe('ChatService', () => {
     expect(res.reply).toContain('Đính chính vận chuyển (đối chiếu DB)');
     expect(res.reply).toContain('459.000 đ');
   });
+
+  it('retries once on transient 503 and falls back to Supabase catalog if direct-llm remains overloaded', async () => {
+    process.env.CHAT_PROVIDER = 'direct-llm';
+    process.env.DIRECT_AI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+    process.env.DIRECT_AI_API_KEY = 'AQ.test-direct-key';
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        text: async () => 'Model overloaded',
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        text: async () => 'Still overloaded',
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await service.chat({
+      sessionId: 'fh-sess-503-fallback',
+      messages: [{ role: 'user', content: 'Tìm sản phẩm dưới 400k' }],
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(res.mode).toBe('supabase-fallback');
+    expect(res.reply).toContain('Áo Polo nam dệt kim cao cấp');
+    expect(res.suggestedProducts[0]?.id).toBe('prod-8');
+  });
 });
