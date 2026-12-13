@@ -19,7 +19,7 @@ export default function RootLayout({
         className="antialiased min-h-screen bg-stone-50 text-stone-900 selection:bg-stone-900 selection:text-white"
       >
         <Script
-          src="https://wit-gate-backend.vercel.app/sdk/guard.js?key=wit-live-a8FsYdaY5k2sSPoRbzMzEpku4sgXHojT4ft73rQe0D8"
+          src="https://wit-gate-backend.vercel.app/sdk/guard.js?key=wit-live-nSjbv2t6iDb2T4xZdB2mjM49iK5hkgLxCV8QGLH-22A"
           strategy="beforeInteractive"
         />
         {children}
